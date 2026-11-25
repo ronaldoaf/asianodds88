@@ -159,7 +159,11 @@ def ciclo(site: AsianOddsSite, cfg: Config, est: Estado, casador: Casador):
         with open("ciclos.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(est.ultimo_ciclo, ensure_ascii=False) + "\n")
     sels = [c for c in cands if c.idx > cfg.minimo_indice_para_publicar]
-    banca = cfg.banca or site.read_credit()
+    banca = cfg.banca or (site.read_credit() if sels else 0.0)
+    if sels and banca <= 0:
+        est.erro("Não consegui ler o saldo (Credit) do site: nenhuma aposta neste ciclo")
+        est.save()
+        return
     for c in sels:
         print(f"{'[SIM]' if cfg.simulacao else '[REAL]'} Under {c.line.ft_line_raw} @{c.line.ft_under} "
               f"em {c.key} ({c.partida.home} v {c.partida.away}), idx {c.idx:.4f}")
