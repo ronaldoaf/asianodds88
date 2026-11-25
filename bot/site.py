@@ -207,13 +207,37 @@ class AsianOddsSite:
             "if (b && document.querySelector('#dlgPlaceBet').offsetParent !== null) b.click(); }"
         )
 
-    def place_open_slip(self, amount: float, min_odd: float) -> dict:
+    def _set_input(self, sel: str, value: str) -> bool:
+        """Preenche um input mesmo se estiver oculto (dispara input/change). False se não existir."""
+        return bool(self.page.evaluate(
+            """([sel, v]) => { const e = document.querySelector(sel); if (!e) return false;
+                 e.value = v; e.dispatchEvent(new Event('input', {bubbles: true}));
+                 e.dispatchEvent(new Event('change', {bubbles: true}));
+                 e.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true})); return true; }""",
+            [sel, value],
+        ))
+
+    def place_open_slip(self, amount: float, min_odd: float, bookie: str = "PIN") -> dict:
         """Preenche e envia o cupom aberto. Só funciona com cfg.simulacao == False."""
         assert not self.cfg.simulacao, "simulação ativa: aposta real bloqueada"
         p = self.page
         t0 = time.time() * 1000
-        p.fill("#betdlg_USR_AMOUNT", f"{amount:.2f}".rstrip("0").rstrip("."))
-        p.fill("#betdlg_minimumprice", f"{min_odd:.3f}")
+        valor = f"{amount:.2f}".rstrip("0").rstrip(".")
+        campo = p.locator("#betdlg_USR_AMOUNT")
+        if campo.is_visible():
+            campo.fill(valor)
+        elif not self._set_input("#betdlg_USR_AMOUNT", valor):
+            return {"error": "campo de valor não encontrado no cupom", "messages": []}
+        # O campo de odd mínima fica oculto quando a opção não está ativa na conta: preenche via JS
+        # (inofensivo) e, de todo modo, confere a odd da casa logo antes de enviar.
+        self._set_input("#betdlg_minimumprice", f"{min_odd:.3f}")
+        atual = p.evaluate(
+            """(bk) => { const t = document.querySelector('#dlgPlaceBet table#ibookie' + bk);
+                 return t ? parseFloat((t.querySelector('.spanPrice')||{}).innerText) || null : null; }""",
+            bookie,
+        )
+        if atual is None or atual + 1e-9 < min_odd:
+            return {"error": f"odd mudou antes do envio: {atual} < {min_odd} (odds changed)", "messages": []}
         p.click("#btnDlgPlaceBetSubmit")
         # diálogo de confirmação (se não estiver desativado em Settings)
         try:

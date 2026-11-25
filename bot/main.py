@@ -126,7 +126,7 @@ def apostar(site: AsianOddsSite, c: Candidato, cfg: Config, banca: float, est: E
         if cfg.simulacao:
             site.close_slip()
             return {**res, "simulado": True}
-        r = site.place_open_slip(valor, odds)  # odd mínima = a odd lida: não aceita pior
+        r = site.place_open_slip(valor, odds, cfg.bookie)  # odd mínima = a odd lida: não aceita pior
         site.close_slip()
         if not r["error"]:
             return {**res, "mensagens": r["messages"][-5:]}
