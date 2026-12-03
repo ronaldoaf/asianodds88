@@ -10,3 +10,5 @@ aliases.json
 pendentes.json
 ciclos.jsonl
 *.log
+estado.json.tmp
+*.corrompido

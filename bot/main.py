@@ -4,6 +4,7 @@ Uso:  python -m bot.main                  (simulação, padrão)
       SIMULACAO=false python -m bot.main  (apostas reais)
 """
 import json
+import os
 import time
 import traceback
 from pathlib import Path
@@ -30,17 +31,50 @@ _tentativas_tela: dict = {}
 class Estado:
     def __init__(self, path: str):
         self.path = Path(path)
-        d = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
+        d = self._ler()
         self.published = d.get("published", [])
         self.errors = d.get("errors", [])
         self.ultimo_ciclo = d.get("ultimo_ciclo")
 
+    def _ler(self) -> dict:
+        """Lê o estado; se o arquivo estiver vazio/corrompido (ex.: bot interrompido no meio de uma
+        gravação antiga), guarda uma cópia .corrompido e começa do zero em vez de quebrar."""
+        if not self.path.exists():
+            return {}
+        try:
+            d = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                raise ValueError("conteúdo não é um objeto JSON")
+            return d
+        except (ValueError, UnicodeDecodeError) as e:
+            bak = self.path.with_name(f"{self.path.name}.{time.strftime('%Y%m%d-%H%M%S')}.corrompido")
+            try:
+                os.replace(self.path, bak)
+            except OSError:
+                bak = None
+            print(f"AVISO: {self.path} vazio ou inválido ({e}); começando com estado vazio."
+                  + (f" Cópia em {bak}" if bak else ""))
+            return {}
+
     def save(self):
         agora = time.time()
         self.published = [p for p in self.published if p["timestamp"] > agora - 7 * DIA]
-        self.path.write_text(json.dumps({"published": self.published, "errors": self.errors[-50:],
-                                         "ultimo_ciclo": self.ultimo_ciclo}, ensure_ascii=False, indent=1),
-                             encoding="utf-8")
+        dados = json.dumps({"published": self.published, "errors": self.errors[-50:],
+                            "ultimo_ciclo": self.ultimo_ciclo}, ensure_ascii=False, indent=1)
+        # gravação atômica: escreve num .tmp e troca de uma vez, para nunca deixar o arquivo pela metade
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(dados)
+            f.flush()
+            os.fsync(f.fileno())
+        for tentativa in range(5):
+            try:
+                os.replace(tmp, self.path)
+                return
+            except PermissionError:  # Windows: arquivo aberto por outro programa (antivírus, editor)
+                if tentativa == 4:
+                    raise
+                time.sleep(0.2)
 
     def ja_publicados(self) -> set:
         return {p["home_v_away"] for p in self.published if p["timestamp"] > time.time() - DIA}
