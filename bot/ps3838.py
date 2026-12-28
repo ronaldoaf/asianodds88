@@ -2,6 +2,8 @@
 
 Mapa da interface (dez/2026, visão "compact" em inglês):
   Página:  https://www.ps3838.com/en/sports/soccer  (jogos ao vivo no bloco .odds-container-live)
+  Menu:    .SportMenuItemComponent.sp29 .market[data-id] ("1|0" = Matches, "100|0" = Team Totals, "1|1" = 1st Half);
+           a opção ativa tem a classe "selected" e define o que aparece na grade
   Login:   #loginId, #pass, .LoginComponent button[type=submit] no topo da própria página
   Jogo:    <table class="events" id="e<EVENTO>">; nomes em [data-home-team]/[data-away-team]/[data-league-name],
            placar em .live-score, relógio em .liveInfo ("1H 11'", "HT", "2H 5'"), vermelhos em i.redCard
@@ -37,6 +39,23 @@ HOOK_JS = """(() => {
   }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
   if (document.documentElement) ligar(); else document.addEventListener('DOMContentLoaded', ligar);
 })();"""
+
+MERCADO_MATCHES = "1|0"
+
+# deixa o futebol em Today > Matches; devolve o que clicou ('' se já estava certo)
+MENU_JS = """(id) => {
+  const it = [...document.querySelectorAll('.SportMenuItemComponent.sp29')].find(e => e.querySelector('.market[data-id]'));
+  if (!it) return '';
+  const hoje = [...it.querySelectorAll('.market-tab')].find(e => /^(today|hoje)$/i.test(e.innerText.trim()));
+  if (hoje && !hoje.classList.contains('active')) { hoje.click(); return 'Today'; }
+  const m = it.querySelector(`.market[data-id="${id}"]`);
+  if (m && !m.classList.contains('selected')) { m.click(); return 'Matches'; }
+  return '';
+}"""
+
+# mercado ativo no menu de futebol, ou null se o menu não está na tela
+ATIVO_JS = """() => { const m = document.querySelector('.SportMenuItemComponent.sp29 .market.selected');
+  return m ? m.dataset.id : null; }"""
 
 # uma linha por par Over/Under do jogo todo, de cada jogo ao vivo
 GRADE_JS = """() => {
@@ -218,7 +237,20 @@ class PS3838Site:
         self._abrir()
 
     def only_live(self) -> bool:
-        return False  # a leitura já se limita ao bloco ao vivo
+        """Garante futebol > Today > Matches (o site pode abrir em outro mercado, como Team Totals).
+        Roda a cada ciclo; a leitura da grade já se limita ao bloco ao vivo. True se mudou algo."""
+        p, mudou = self.page, False
+        for _ in range(4):
+            clicou = p.evaluate(MENU_JS, MERCADO_MATCHES)
+            if not clicou:
+                break
+            print(f"Menu do PS3838 ajustado: {clicou}.")
+            mudou = True
+            p.wait_for_timeout(2500)  # a grade recarrega depois do clique
+        ativo = p.evaluate(ATIVO_JS)
+        if ativo not in (None, MERCADO_MATCHES):
+            raise RuntimeError(f"não consegui selecionar Matches no menu (ativo: {ativo})")
+        return mudou
 
     def is_logged_out(self) -> bool:
         try:

@@ -16,6 +16,8 @@ UNDER = "77|0|3|4|0|2.25"
 ALT = "77|0|3|4|1|2.5"
 
 PAGINA = """<div class="dropdown-wrapper balance"><div class="balance-visible"><span>1,234.56 <span>USD</span></span></div></div>
+<div class="SportMenuItemComponent sp29"><div class="market-tab active">Today</div><div class="market-tab">Early</div>
+<div class="market" data-id="1|0">Matches</div><div class="market selected" data-id="100|0">Team Totals</div></div>
 <div id="oddspage"><div class="odds-container-live"><table class="events" id="e77"><tr>
 <td><span class="live-score">1-0</span><span class="liveInfo">HT </span></td>
 <td data-home-team="Al Ahly" data-away-team="Petrojet" data-league-name="Egypt - Premier League">
@@ -30,6 +32,10 @@ PAGINA = """<div class="dropdown-wrapper balance"><div class="balance-visible"><
 </td></tr></table></div></div><div class="SingleBetComponent"></div>
 <script>
 window.cfg = { odd: '1.900', confirma: false, aviso: '' }; window.envios = 0;
+for (const c of ['market', 'market-tab']) document.querySelectorAll('.' + c).forEach(e => e.onclick = () => {
+  if (window.cfg.travado) return;
+  document.querySelectorAll('.' + c).forEach(x => x.classList.remove('selected', 'active'));
+  e.classList.add(c === 'market' ? 'selected' : 'active'); });
 const slip = document.querySelector('.SingleBetComponent');
 document.querySelectorAll('a.odds').forEach(a => a.onclick = () => setTimeout(() => {
   slip.innerHTML = `<div class="BetItemComponent" data-id="${window.cfg.id || a.id}">${window.cfg.aviso}
@@ -106,6 +112,20 @@ def test_grade(site):
     assert (a.ft_line, a.ft_over, a.ft_under, a.is_main_market) == (2.25, 1.934, 1.9, True)
     assert site.read_credit() == 1234.56
     assert linhas_da_grade([{"placar": "", "liga": "", "odds": {}}]) == []
+
+
+def test_menu_volta_para_matches(site):
+    site.page.evaluate("document.querySelectorAll('.market-tab')[1].click()")
+    assert site.only_live() is True
+    assert site.page.locator(".selected").inner_text() == "Matches"
+    assert site.page.locator(".active").inner_text() == "Today"
+    assert site.only_live() is False
+
+
+def test_menu_travado_em_team_totals_da_erro(site):
+    site.page.evaluate("window.cfg.travado = true")
+    with pytest.raises(RuntimeError, match="Matches"):
+        site.only_live()
 
 
 def test_visitante_nao_usa_odds(site):
