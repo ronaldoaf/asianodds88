@@ -32,6 +32,19 @@ cp .env.example .env                              # preencha AO_*, APOSTEME_*
 python -m bot.main
 ```
 
+## PS3838
+O mesmo bot funciona no ps3838.com (`bot/ps3838.py`), com o mesmo modelo, regras, valores, `estado.json` e `aliases.json`.
+```bash
+python -m bot.main --site ps3838 --simular   # nunca envia aposta, mesmo com SIMULACAO=false
+python -m bot.main --site ps3838             # segue o SIMULACAO do .env
+python -m bot.aposta_teste "Time" --site ps3838            # mostra o cupom, sem apostar
+python -m bot.aposta_teste "Time" --site ps3838 --apostar  # pede para digitar SIM e aposta o mínimo
+python -m pytest tests -q                    # testes com um site falso local
+```
+- Login: `LOGIN` e `PASSWORD` em `ps3838/.env`. O bot tenta uma vez; se o site recusar ou pedir código, entre na janela.
+- Usa o mesmo `perfil-chrome`: feche o bot da AsianOdds antes. `SITE=ps3838` no `.env` torna o PS3838 o padrão.
+- Se o envio ficar sem resposta, o bot registra o jogo e não repete a aposta: confira em Pending Bets.
+
 ## Pontos de atenção
 - O modelo foi treinado com odds da Bet365; as da Pinnacle tendem a ser maiores e inflar o índice. Rode em simulação e
   revise `MINIMO_INDICE` antes de apostar.

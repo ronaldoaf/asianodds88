@@ -1,8 +1,11 @@
-"""Loop principal (equivalente ao ciclo() do bot365_blogabet), apostando Under no intervalo via AsianOdds.
+"""Loop principal (equivalente ao ciclo() do bot365_blogabet), apostando Under no intervalo via PS3838 ou AsianOdds.
 
 Uso:  python -m bot.main                  (simulação, padrão)
       SIMULACAO=false python -m bot.main  (apostas reais)
+      python -m bot.main --site ps3838 --simular   (PS3838 em simulação, mesmo com SIMULACAO=false no .env)
+      python -m bot.main --site ps3838             (PS3838, seguindo o SIMULACAO do .env)
 """
+import argparse
 import json
 import os
 import time
@@ -13,7 +16,7 @@ from .casamento import Casador
 from .config import Config
 from .modelo import calc_index, perc_banca
 from .models import parse_line
-from .site import AsianOddsSite
+from .ps3838 import criar_site
 from .stats import fetch_stats
 from .strategy import Candidato, avaliar
 
@@ -89,7 +92,7 @@ class Estado:
         self.errors.append({"data": msg, "timestamp": time.time()})
 
 
-def odd_casa(site: AsianOddsSite, ln, cfg: Config):
+def odd_casa(site, ln, cfg: Config):
     """Abre o cupom da linha e devolve o registro da casa (cfg.bookie) com preço, ou None."""
     slip = site.open_under_slip(ln.lid)
     site.close_slip()
@@ -101,7 +104,7 @@ def odd_casa(site: AsianOddsSite, ln, cfg: Config):
     return book
 
 
-def escolher_linha_casa(site: AsianOddsSite, c: Candidato, cfg: Config, max_linhas: int = 4):
+def escolher_linha_casa(site, c: Candidato, cfg: Config, max_linhas: int = 4):
     """A odd da grade é a melhor entre TODAS as casas da AsianOdds, que pode ser bem maior que a da
     casa em que apostamos. Aqui o índice é recalculado com a odd real da casa em cada linha válida,
     e fica a linha de maior índice. Devolve (Line, odd_casa, idx, detalhes)."""
@@ -122,7 +125,7 @@ def escolher_linha_casa(site: AsianOddsSite, c: Candidato, cfg: Config, max_linh
     return melhor, detalhes
 
 
-def apostar(site: AsianOddsSite, c: Candidato, cfg: Config, banca: float, est: Estado,
+def apostar(site, c: Candidato, cfg: Config, banca: float, est: Estado,
             ln=None, odds=None, idx=None) -> dict:
     """Abre o cupom, relê a odd da casa, recalcula índice/valor e (se não for simulação) aposta."""
     ln = ln or c.line
@@ -170,7 +173,7 @@ def apostar(site: AsianOddsSite, c: Candidato, cfg: Config, banca: float, est: E
     raise RuntimeError(f"Aposta não confirmada em {c.key}")
 
 
-def ciclo(site: AsianOddsSite, cfg: Config, est: Estado, casador: Casador):
+def ciclo(site, cfg: Config, est: Estado, casador: Casador):
     stats = fetch_stats(cfg.licenca, cfg.usuario, cfg.max_idade_stats_min)
     lines = site.live_lines()
     cands, desc = avaliar(stats, lines, cfg, est.ja_publicados(), casador)
@@ -233,13 +236,19 @@ def ciclo(site: AsianOddsSite, cfg: Config, est: Estado, casador: Casador):
 
 
 def main() -> None:
-    cfg = Config.load()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--site", choices=("asianodds", "ps3838"), default="", help="padrão: SITE do .env, ou asianodds")
+    ap.add_argument("--simular", action="store_true", help="força simulação: nunca envia aposta")
+    a = ap.parse_args()
+    cfg = Config.load(a.site)
+    if a.simular:
+        cfg.simulacao = True
     if not cfg.licenca or not cfg.usuario:
         raise SystemExit("Defina APOSTEME_LICENCA e APOSTEME_USUARIO no .env")
-    print(f"Modo: {'SIMULAÇÃO' if cfg.simulacao else 'APOSTAS REAIS'} | casa {cfg.bookie} | idx mín {cfg.minimo_indice_para_publicar}")
+    print(f"Site: {cfg.site} | Modo: {'SIMULAÇÃO' if cfg.simulacao else 'APOSTAS REAIS'} | casa {cfg.bookie} | idx mín {cfg.minimo_indice_para_publicar}")
     est = Estado(cfg.estado_arquivo)
     casador = Casador(minimo=cfg.jaro_minimo)
-    site = AsianOddsSite(cfg)
+    site = criar_site(cfg)
     site.start()
     t_reload = time.time()
     try:

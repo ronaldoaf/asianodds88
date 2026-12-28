@@ -1,0 +1,187 @@
+"""Testes do módulo PS3838 com um site falso local: nada sai para a internet e nenhuma aposta é enviada.
+
+Uso:  python -m pytest tests -q
+"""
+import json
+
+import pytest
+from playwright.sync_api import sync_playwright
+
+from bot import main as m
+from bot.config import Config
+from bot.modelo import calc_index
+from bot.ps3838 import PS3838Site, linhas_da_grade, mesma_selecao, minuto, numero, resultado_envio
+
+UNDER = "77|0|3|4|0|2.25"
+ALT = "77|0|3|4|1|2.5"
+
+PAGINA = """<div class="dropdown-wrapper balance"><div class="balance-visible"><span>1,234.56 <span>USD</span></span></div></div>
+<div id="oddspage"><div class="odds-container-live"><table class="events" id="e77"><tr>
+<td><span class="live-score">1-0</span><span class="liveInfo">HT </span></td>
+<td data-home-team="Al Ahly" data-away-team="Petrojet" data-league-name="Egypt - Premier League">
+ <div class="team-name-container"><span>Al Ahly</span><span><i class="card redCard">1</i>Petrojet</span></div></td><td>
+<div class="odds"><a class="odds" id="77|0|3|3|0|2.25"><p>2-2.5</p><span>1.934</span></a><div class="style-lock lock-hidden"></div></div>
+<div class="odds"><a class="odds" id="77|0|3|4|0|2.25"><p>u</p><span>1.900</span></a><div class="style-lock lock-hidden"></div></div>
+<div class="odds"><a class="odds" id="77|0|3|3|1|2.5"><p>2.5</p><span>2.320</span></a><div class="style-lock lock-hidden"></div></div>
+<div class="odds"><a class="odds" id="77|0|3|4|1|2.5"><p>u</p><span>1.617</span></a><div class="style-lock lock-hidden"></div></div>
+<div class="odds"><a class="odds" id="77|0|3|3|1|2"><p>2</p><span>1.5</span></a><div class="style-lock"></div></div>
+<div class="odds"><a class="odds" id="77|1|3|4|0|1"><p>u</p><span>1.8</span></a></div>
+<div class="odds"><a class="odds" id="77|0|2|1|0|0.5"><p>0.5</p><span>1.7</span></a></div>
+</td></tr></table></div></div><div class="SingleBetComponent"></div>
+<script>
+window.cfg = { odd: '1.900', confirma: false, aviso: '' }; window.envios = 0;
+const slip = document.querySelector('.SingleBetComponent');
+document.querySelectorAll('a.odds').forEach(a => a.onclick = () => setTimeout(() => {
+  slip.innerHTML = `<div class="BetItemComponent" data-id="${window.cfg.id || a.id}">${window.cfg.aviso}
+   <div class="remove-icon"></div><span class="odds-info">@<span class="odds"> ${window.cfg.odd}</span></span>
+   <input class="input-stake stake"><span class="min-value">5.00</span><span class="max-value">1,000.00</span>
+   <span class="value-max-match">800.00</span></div><button class="place-bet-btn">Place 1 bet</button>`;
+  slip.querySelector('.remove-icon').onclick = () => slip.innerHTML = '';
+  const enviar = () => { window.envios++; fetch('http://falso.test/bet-placement/buyV2?uniqueRequestId=1', {method: 'POST'}); };
+  slip.querySelector('.place-bet-btn').onclick = () => {
+    if (!window.cfg.confirma) return enviar();
+    const d = document.createElement('div'); d.setAttribute('role', 'dialog');
+    d.innerHTML = '<p>Confirm bets</p><button>Cancel</button><button>OK</button>';
+    d.lastChild.onclick = () => { d.remove(); enviar(); }; document.body.append(d); };
+}, 50));
+</script>"""
+
+
+@pytest.fixture(scope="module")
+def nav():
+    with sync_playwright() as pw:
+        b = pw.chromium.launch()
+        yield b
+        b.close()
+
+
+@pytest.fixture
+def site(nav):
+    ctx = nav.new_context()
+    s = PS3838Site(Config(site="ps3838", bookie="PS3838", simulacao=False))
+    s.page = ctx.new_page()
+    s.resposta = {"response": [{"status": "ACCEPTED", "wagerId": 9}]}
+
+    def rota(r):
+        if "bet-placement/" in r.request.url:
+            r.fulfill(status=200, content_type="application/json", body=json.dumps(s.resposta))
+        elif r.request.url == "http://falso.test/":
+            r.fulfill(status=200, content_type="text/html", body=PAGINA)
+        else:
+            r.abort()
+
+    ctx.route("**/*", rota)
+    s.page.goto("http://falso.test/")
+    yield s
+    ctx.close()
+
+
+def envios(s):
+    return s.page.evaluate("window.envios")
+
+
+def test_numeros_e_minuto():
+    assert [numero(x) for x in ("1,234.56 USD", "1.234,56", "980", "1,000", "0.00", ".....", "")] == \
+        [1234.56, 1234.56, 980, 1000, 0, None, None]
+    assert [minuto(x) for x in ("HT ", "1H 11'", "2H 5'", "2H", "ET 3'")] == [None, 11, 50, 45, 999]
+
+
+def test_mesma_selecao():
+    assert mesma_selecao("7|0|3|4|1|2", "7|0|3|4|0|2.0")
+    for outro in ("7|0|3|3|1|2", "8|0|3|4|1|2", "7|1|3|4|1|2", "7|0|3|4|1|2.25", "123", ""):
+        assert not mesma_selecao("7|0|3|4|1|2", outro)
+
+
+def test_resultado_envio():
+    assert resultado_envio({"response": [{"status": "ACCEPTED", "wagerId": 9}]}) == ("ACCEPTED", "9")
+    assert resultado_envio([{"status": "PROCESSED_WITH_ERROR", "errorCode": "LINE_CHANGED"}]) == ("ERRO", "LINE_CHANGED")
+    assert resultado_envio({"x": 1}) == ("", "")
+
+
+def test_grade(site):
+    ls = {ln.lid: ln for ln in site.live_lines()}
+    assert set(ls) == {UNDER, ALT}  # sem trancadas, 1º tempo e handicap
+    a = ls[UNDER]
+    assert (a.home_goals, a.away_goals, a.red_home, a.red_away, a.minute) == (1, 0, 0, 1, None)
+    assert (a.ft_line, a.ft_over, a.ft_under, a.is_main_market) == (2.25, 1.934, 1.9, True)
+    assert site.read_credit() == 1234.56
+    assert linhas_da_grade([{"placar": "", "liga": "", "odds": {}}]) == []
+
+
+def test_visitante_nao_usa_odds(site):
+    site.page.evaluate("document.querySelector('.dropdown-wrapper').remove()")
+    with pytest.raises(RuntimeError):
+        site.live_lines()
+
+
+def test_cupom_le_e_fecha(site):
+    b = site.open_under_slip(UNDER)["books"][0]
+    assert (b["price"], b["min"], b["max"], b["line"]) == (1.9, 5, 800, "2.25")
+    site.close_slip()
+    assert site._cupom() == [] and envios(site) == 0
+
+
+def test_cupom_com_selecao_errada(site):
+    site.page.evaluate("window.cfg.id = '77|0|3|3|0|2.25'")
+    with pytest.raises(RuntimeError, match="diferente"):
+        site.open_under_slip(UNDER)
+
+
+@pytest.mark.parametrize("confirma", [False, True])
+def test_envio_aceito(site, confirma):
+    site.page.evaluate("(c) => window.cfg.confirma = c", confirma)
+    site.open_under_slip(UNDER)
+    assert site.place_open_slip(12.5, 1.9) == {"error": "", "messages": ["aceita #9"]}
+    assert envios(site) == 1
+
+
+def test_nao_envia_com_odd_pior_nem_em_simulacao(site):
+    site.open_under_slip(UNDER)
+    assert "odds" in site.place_open_slip(10, 1.95)["error"]
+    site.cfg.simulacao = True
+    with pytest.raises(AssertionError):
+        site.place_open_slip(10, 1.9)
+    assert envios(site) == 0
+
+
+@pytest.mark.parametrize("corpo", [{"odds": "price changed"}, []])
+def test_resultado_incerto_nao_repete(site, corpo):
+    """O main repete o envio se o erro tiver odds/price/changed: resultado incerto nunca pode ter."""
+    site.resposta = corpo
+    site.page.evaluate("window.cfg.aviso = '<div class=\"BetItemError warning odds-change\">Odds changed</div>'")
+    site.open_under_slip(UNDER)
+    e = site.place_open_slip(10, 1.9)["error"].lower()
+    assert "confira" in e and not any(w in e for w in ("odds", "price", "changed"))
+
+
+class _Estado:
+    def apostado_hoje(self):
+        return 0
+
+
+def _candidato(site):
+    st = {"gH": 1, "gA": 0, "cH": 2, "cA": 2, "daH": 20, "daA": 18, "sH": 3, "sA": 2, "W": 0.1, "gl_0": 2.5}
+    ln = next(x for x in site.live_lines() if x.lid == UNDER)
+    return type("C", (), {"key": "jogo", "st": st, "line": ln, "idx": calc_index(st, ln.ft_line, ln.ft_under)})()
+
+
+def test_main_simulado_nao_envia(site):
+    site.cfg.simulacao, site.cfg.minimo_indice_para_publicar = True, -9
+    r = m.apostar(site, _candidato(site), site.cfg, 1000, _Estado())
+    assert r["simulado"] and r["odds"] == 1.9 and r["valor"] >= 5
+    assert envios(site) == 0
+
+
+def test_main_incerto_envia_uma_vez(site):
+    site.cfg.minimo_indice_para_publicar, site.resposta = -9, {"odds": 1}
+    with pytest.raises(RuntimeError, match="confira"):
+        m.apostar(site, _candidato(site), site.cfg, 1000, _Estado())
+    assert envios(site) == 1
+
+
+def test_main_odd_mudou_tenta_de_novo(site):
+    site.cfg.minimo_indice_para_publicar = -9
+    site.resposta = [{"status": "PROCESSED_WITH_ERROR", "errorCode": "LINE_CHANGED"}]
+    with pytest.raises(RuntimeError, match="LINE_CHANGED"):
+        m.apostar(site, _candidato(site), site.cfg, 1000, _Estado())
+    assert envios(site) == 3

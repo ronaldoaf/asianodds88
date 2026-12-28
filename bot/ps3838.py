@@ -1,0 +1,389 @@
+"""Controle do site ps3838.com via Playwright, com a mesma interface de AsianOddsSite.
+
+Mapa da interface (dez/2026, visão "compact" em inglês):
+  Página:  https://www.ps3838.com/en/sports/soccer  (jogos ao vivo no bloco .odds-container-live)
+  Login:   #loginId, #pass, .LoginComponent button[type=submit] no topo da própria página
+  Jogo:    <table class="events" id="e<EVENTO>">; nomes em [data-home-team]/[data-away-team]/[data-league-name],
+           placar em .live-score, relógio em .liveInfo ("1H 11'", "HT", "2H 5'"), vermelhos em i.redCard
+  Odd:     <a class="odds" id="EVENTO|PERIODO|MERCADO|LADO|ALT|LINHA">
+           período 0 = jogo todo, mercado 3 = gols, lado 3 = Over / 4 = Under, ALT 1 = linha alternativa
+  Cupom:   .SingleBetComponent .BetItemComponent[data-id="EVENTO|PERIODO|MERCADO|LADO|ALT|LINHA"]
+           .odds-info .odds (odd), .min-value/.max-value (limites), .value-max-match (limite no jogo),
+           input.stake (valor), .place-bet-btn (enviar), .BetItemError (avisos)
+  Envio:   POST bet-placement/buy...; a resposta traz status ACCEPTED, PENDING_ACCEPTANCE ou PROCESSED_WITH_ERROR.
+           O resultado é lido dela, e não só da tela: um aviso antigo de odd no cupom não prova que a aposta falhou.
+
+A conta não tem acesso à API oficial (NO_API_ACCESS), por isso o bot usa a tela. Ele não tenta esconder que é
+automatizado nem contornar verificações: se o site pedir código ou recusar o login, quem entra é o usuário.
+"""
+import json
+import re
+import time
+from typing import List, Optional
+
+from playwright.sync_api import BrowserContext, Page, TimeoutError as PWTimeout, sync_playwright
+
+from .config import Config
+from .models import Line, parse_odd
+
+HOOK_JS = """(() => {
+  if (window.__psBot || window.top !== window) return;
+  window.__psBot = { lastMut: Date.now() };
+  const ligar = () => new MutationObserver((ms) => {
+    for (const m of ms) {
+      const e = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+      if (e && e.closest && e.closest('#oddspage')) { window.__psBot.lastMut = Date.now(); return; }
+    }
+  }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  if (document.documentElement) ligar(); else document.addEventListener('DOMContentLoaded', ligar);
+})();"""
+
+# uma linha por par Over/Under do jogo todo, de cada jogo ao vivo
+GRADE_JS = """() => {
+  const out = [];
+  for (const t of document.querySelectorAll('.odds-container-live table.events')) {
+    const n = t.querySelector('[data-home-team]');
+    if (!n) continue;
+    const txt = (s) => ((t.querySelector(s) || {}).innerText || '').trim();
+    const nomes = n.querySelectorAll('.team-name-container > span');
+    const verm = (e) => { const c = e && e.querySelector('i.redCard'); return c ? parseInt(c.innerText) || 1 : 0; };
+    const odds = {};
+    for (const a of t.querySelectorAll('a.odds[id]')) {
+      const p = a.id.split('|');
+      if (p.length !== 6 || p[1] !== '0' || p[2] !== '3') continue;
+      const cadeado = a.parentElement && a.parentElement.querySelector('.style-lock');
+      if (cadeado && !cadeado.classList.contains('lock-hidden')) continue;
+      const k = p[4] + '|' + p[5];
+      odds[k] = odds[k] || {};
+      odds[k][p[3] === '3' ? 'over' : 'under'] = { id: a.id, odd: ((a.querySelector('span') || {}).innerText || '').trim() };
+    }
+    out.push({ evento: t.id.replace(/^e/, ''), home: n.dataset.homeTeam.trim(), away: n.dataset.awayTeam.trim(),
+               liga: n.dataset.leagueName || '', placar: txt('.live-score'), relogio: txt('.liveInfo'),
+               vh: verm(nomes[0]), va: verm(nomes[1]), odds });
+  }
+  return out;
+}"""
+
+CUPOM_JS = """() => {
+  const its = [...document.querySelectorAll('.SingleBetComponent .BetItemComponent')];
+  const t = (e, s) => ((e.querySelector(s) || {}).innerText || '').trim();
+  return its.map(e => ({
+    id: e.dataset.id || '', odd: t(e, '.odds-info .odds'), min: t(e, '.min-value'), max: t(e, '.max-value'),
+    max_jogo: t(e, '.value-max-match'), erro: t(e, '.BetItemError'),
+    aceita: !!e.querySelector('.BetAcceptedHeader'), pendente: !!e.querySelector('.pending-acceptance'),
+    texto: t(e, '.selection'), jogo: t(e, '.bet-event'), placar: t(e, '.score'),
+  }));
+}"""
+
+
+def numero(s: Optional[str]) -> Optional[float]:
+    """"1,234.56", "1.234,56" ou "980" -> float. O último separador é o decimal se vier seguido de 1 ou 2 dígitos."""
+    m = re.search(r"\d[\d.,]*", s or "")
+    if not m:
+        return None
+    t = m.group(0).rstrip(".,")
+    d = re.search(r"[.,](\d{1,2})$", t)
+    inteiro = re.sub(r"[.,]", "", t[:d.start()] if d else t)
+    return float(f"{inteiro}.{d.group(1)}" if d else inteiro)
+
+
+def minuto(relogio: str) -> Optional[int]:
+    """Mesma escala do game_minute da AsianOdds: 2º tempo = 45 + minuto; intervalo = None."""
+    r = (relogio or "").strip().upper()
+    m = re.match(r"([12])H\D*(\d+)?", r)
+    if m:
+        return (45 if m.group(1) == "2" else 0) + int(m.group(2) or 0)
+    if r.startswith(("ET", "OT", "PEN")):
+        return 999  # prorrogação/pênaltis: descartado por minuto_alto
+    return None
+
+
+def linhas_da_grade(jogos: List[dict]) -> List[Line]:
+    out = []
+    for j in jogos:
+        m = re.match(r"\s*(\d+)\s*-\s*(\d+)", j["placar"])
+        if not m or re.search(r"corner|booking", j["liga"], re.I):
+            continue  # sem placar não dá para conferir com as stats
+        for k, par in j["odds"].items():
+            over, under = par.get("over"), par.get("under")
+            if not over or not under:
+                continue
+            raw = k.split("|")[1]
+            out.append(Line(
+                lid=under["id"], match_id=j["evento"], league=j["liga"], home=j["home"], away=j["away"],
+                home_goals=int(m.group(1)), away_goals=int(m.group(2)), red_home=j["vh"], red_away=j["va"],
+                minute=minuto(j["relogio"]), ft_line=float(raw), ft_line_raw=raw,
+                ft_over=parse_odd(over["odd"]), ft_under=parse_odd(under["odd"])))
+    return out
+
+
+def mesma_selecao(id_grade: str, id_cupom: str) -> bool:
+    """Evento, período, mercado, lado e linha iguais (o marcador ALT não muda a aposta)."""
+    a, b = id_grade.split("|"), id_cupom.split("|")
+    try:
+        return len(a) == len(b) == 6 and a[:4] == b[:4] and float(a[5]) == float(b[5])
+    except ValueError:
+        return False
+
+
+def resultado_envio(corpo) -> tuple:
+    """Lê a resposta do bet-placement -> (status, detalhe). status: ACCEPTED, PENDING_ACCEPTANCE, ERRO ou ''."""
+    achados = []
+
+    def anda(o):
+        if isinstance(o, dict):
+            if isinstance(o.get("status"), str):
+                achados.append(o)
+            for v in o.values():
+                anda(v)
+        elif isinstance(o, list):
+            for v in o:
+                anda(v)
+
+    anda(corpo)
+    for st in ("ACCEPTED", "PENDING_ACCEPTANCE"):  # na dúvida, vale o que indica que a aposta existe
+        for o in achados:
+            if o["status"].upper() == st:
+                return st, str(o.get("wagerId") or o.get("betId") or "")
+    for o in achados:
+        if o["status"].upper() == "PROCESSED_WITH_ERROR":
+            return "ERRO", str(o.get("errorCode") or "sem código")
+    return "", ""
+
+
+class PS3838Site:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self._pw = None
+        self.ctx: Optional[BrowserContext] = None
+        self.page: Optional[Page] = None
+        self._login_auto_falhou = False
+
+    # ---------- sessão ----------
+    def start(self) -> None:
+        self._pw = sync_playwright().start()
+        try:
+            self.ctx = self._pw.chromium.launch_persistent_context(
+                self.cfg.profile_dir, headless=self.cfg.headless, viewport={"width": 1500, "height": 900})
+        except Exception as e:
+            self._pw.stop()
+            raise SystemExit(f"Não consegui abrir o navegador com o perfil '{self.cfg.profile_dir}'. Se o bot da "
+                             f"AsianOdds ainda estiver rodando, feche-o antes.\n{str(e).splitlines()[0]}")
+        self.ctx.add_init_script(HOOK_JS)
+        self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
+        self._abrir()
+
+    def stop(self) -> None:
+        if self.ctx:
+            self.ctx.close()
+        if self._pw:
+            self._pw.stop()
+
+    def _abrir(self) -> None:
+        self.page.goto(self.cfg.ps_url, wait_until="domcontentloaded", timeout=60000)
+        self.ensure_logged_in()
+
+    def _logado(self) -> bool:
+        return self.page.locator(".dropdown-wrapper.balance").count() > 0
+
+    def _espera_logado(self, segundos: float) -> bool:
+        try:
+            self.page.wait_for_selector(".dropdown-wrapper.balance", state="attached", timeout=segundos * 1000)
+            return True
+        except PWTimeout:
+            return False
+
+    def ensure_logged_in(self, wait_manual_s: int = 300) -> None:
+        p = self.page
+        p.wait_for_selector(".dropdown-wrapper.balance, #loginId", state="attached", timeout=60000)
+        if not self._logado():
+            # Uma única tentativa automática por execução: repetir login recusado pode bloquear a conta.
+            if self.cfg.user and self.cfg.password and not self._login_auto_falhou:
+                p.fill("#loginId", self.cfg.user)
+                p.fill("#pass", self.cfg.password)
+                p.click(".LoginComponent button[type=submit]")
+                self._login_auto_falhou = not self._espera_logado(30)
+            if not self._logado():
+                print(f"Faça o login no PS3838 manualmente na janela do navegador (até {wait_manual_s}s)...")
+                if not self._espera_logado(wait_manual_s):
+                    raise RuntimeError("PS3838 sem login")
+            self._login_auto_falhou = False
+            p.goto(self.cfg.ps_url, wait_until="domcontentloaded", timeout=60000)
+        try:
+            p.wait_for_selector(".odds-container-live table.events", state="attached", timeout=30000)
+        except PWTimeout:
+            print("Aviso: nenhum jogo ao vivo na grade em 30 s; seguindo.")
+
+    def reload(self) -> None:
+        self._abrir()
+
+    def only_live(self) -> bool:
+        return False  # a leitura já se limita ao bloco ao vivo
+
+    def is_logged_out(self) -> bool:
+        try:
+            return not self._logado()
+        except Exception:
+            return False  # página navegando no meio da checagem
+
+    # ---------- grade ----------
+    def feed_age_s(self) -> float:
+        """Segundos desde a última mudança na grade; 0 se não há jogo ao vivo (nada a atualizar)."""
+        return self.page.evaluate(
+            """() => !document.querySelector('.odds-container-live table.events [data-home-team]') ? 0
+                 : window.__psBot ? (Date.now() - window.__psBot.lastMut) / 1000 : 1e9""")
+
+    def live_lines(self) -> List[Line]:
+        if not self._logado():  # visitante vê odds atrasadas
+            raise RuntimeError("PS3838 sem login: não uso as odds de visitante (atrasadas)")
+        return linhas_da_grade(self.page.evaluate(GRADE_JS))
+
+    def line_on_screen(self, lid: str) -> bool:
+        return bool(self.page.evaluate("(id) => !!document.getElementById(id)", lid))
+
+    def read_credit(self) -> float:
+        """Saldo disponível no topo da página; 0 se não conseguir ler (o bot então não aposta)."""
+        p = self.page
+        if p.locator(".dropdown-wrapper.balance .balance-hidden").count():
+            try:  # saldo oculto ("....."): usa o próprio botão de olho do site
+                p.locator(".dropdown-wrapper.balance .balance-detail").first.click(timeout=5000)
+                p.locator(".balance-total .icon-eye-blind-dark").first.click(timeout=5000)
+                p.locator(".dropdown-wrapper.balance .balance-detail").first.click(timeout=5000)
+            except Exception:
+                return 0.0
+        vis = p.locator(".dropdown-wrapper.balance .balance-visible")
+        return (numero(vis.first.inner_text()) or 0.0) if vis.count() else 0.0
+
+    # ---------- cupom ----------
+    def _cupom(self) -> List[dict]:
+        return self.page.evaluate(CUPOM_JS)
+
+    def close_slip(self) -> None:
+        """Tira todas as seleções do cupom (não afeta apostas já aceitas)."""
+        for _ in range(10):
+            if not self.page.evaluate(
+                """() => { const b = document.querySelector('.SingleBetComponent .BetItemComponent .remove-icon');
+                     if (b) b.click(); return !!b; }"""):
+                break
+            self.page.wait_for_timeout(200)
+
+    def open_under_slip(self, lid: str) -> Optional[dict]:
+        """Clica no Under da linha e lê o cupom."""
+        p = self.page
+        self.close_slip()
+        if self._cupom():
+            raise RuntimeError("não consegui esvaziar o cupom")
+        if not p.evaluate("(id) => { const a = document.getElementById(id); if (a) a.click(); return !!a; }", lid):
+            return None
+        fim, it = time.time() + 12, None
+        while time.time() < fim:
+            its = self._cupom()
+            it = its[0] if len(its) == 1 else None
+            if it and ((numero(it["max"]) or 0) > 0 or (it["erro"] and not it["odd"])):
+                break
+            p.wait_for_timeout(250)
+        if not it:
+            raise RuntimeError("o cupom não abriu com exatamente uma seleção")
+        if not mesma_selecao(lid, it["id"]):
+            raise RuntimeError(f"seleção do cupom ({it['id']}) diferente da linha pedida ({lid})")
+        if p.locator(".SingleBetComponent .truncated-currencies").count():
+            raise RuntimeError("cupom em unidade de moeda reduzida (x1000): não suportado")
+        odd, mx = parse_odd(it["odd"]), numero(it["max"])
+        if odd and odd > 20:
+            raise RuntimeError(f"odd {odd} não parece decimal: ajuste o formato para Decimal no site")
+        if not mx or not odd:
+            print(f"      cupom sem preço/limite: {it['erro'] or 'sem mensagem'}")
+            odd = None
+        limites = [v for v in (mx, numero(it["max_jogo"])) if v]
+        book = {"code": self.cfg.bookie, "checked": True, "price": odd, "min": numero(it["min"]),
+                "max": min(limites) if limites else None, "line": lid.split("|")[5]}
+        return {"caption": it["texto"], "score": it["placar"], "teams": it["jogo"], "average": odd, "books": [book]}
+
+    def place_open_slip(self, amount: float, min_odd: float, bookie: str = "") -> dict:
+        """Preenche e envia o cupom aberto. Só funciona com cfg.simulacao == False."""
+        assert not self.cfg.simulacao, "simulação ativa: aposta real bloqueada"
+        p = self.page
+        its = self._cupom()
+        if len(its) != 1 or its[0]["aceita"] or its[0]["pendente"]:
+            return {"error": "cupom não está com exatamente uma seleção nova", "messages": []}
+        sel_id = its[0]["id"]
+        campo = p.locator(".SingleBetComponent .BetItemComponent input.stake")
+        if campo.count() != 1:
+            return {"error": "campo de valor não encontrado no cupom", "messages": []}
+        campo.fill(f"{amount:.2f}")
+        p.wait_for_timeout(300)
+        if numero(campo.input_value()) != round(amount, 2):
+            return {"error": f"o cupom mostra valor {campo.input_value()} em vez de {amount:.2f}", "messages": []}
+
+        # escuta a resposta do envio antes de clicar
+        respostas = []
+        ouvir = lambda r: respostas.append(r) if "bet-placement/" in r.url else None  # noqa: E731
+        p.on("response", ouvir)
+        try:
+            # confere seleção e odd e clica no mesmo instante, para a odd não mudar entre a checagem e o clique
+            r = p.evaluate(
+                """([id, min]) => {
+                    const its = document.querySelectorAll('.SingleBetComponent .BetItemComponent');
+                    if (its.length !== 1 || its[0].dataset.id !== id) return 'seleção do cupom mudou';
+                    const odd = parseFloat((its[0].querySelector('.odds-info .odds') || {}).innerText);
+                    if (!(odd + 1e-9 >= min)) return `odd mudou antes do envio: ${odd} < ${min} (odds changed)`;
+                    const b = document.querySelector('.SingleBetComponent .place-bet-btn');
+                    if (!b || b.disabled) return 'botão de apostar indisponível';
+                    b.click(); return ''; }""",
+                [sel_id, min_odd])
+            if r:
+                return {"error": r, "messages": []}
+            return self._resultado(respostas)
+        finally:
+            p.remove_listener("response", ouvir)
+
+    def _resultado(self, respostas: list, espera_s: float = 45, espera_pendente_s: float = 60) -> dict:
+        """Depois do clique. Se o resultado for incerto, o erro NÃO contém "odds"/"price"/"changed": o main só
+        repete o envio com essas palavras, e repetir uma aposta incerta poderia duplicá-la."""
+        p = self.page
+        confirmado = False
+        fim = time.time() + espera_s
+        while time.time() < fim and not respostas:
+            dlg = p.locator("[role=dialog]:visible")
+            if dlg.count() and not confirmado:
+                txt = dlg.first.inner_text().strip()
+                if re.search(r"confirm bet", txt, re.I):
+                    dlg.first.get_by_role("button", name=re.compile(r"^\s*ok\s*$", re.I)).click()
+                    confirmado = True
+                else:
+                    print("      aviso do site:", " ".join(txt.split())[:300])  # fora do erro: poderia conter "odds"
+                    return {"error": "o site mostrou um aviso em vez de enviar (veja o log)", "messages": []}
+            p.wait_for_timeout(200)
+        incerto = "envio sem confirmação: confira em Pending Bets antes de qualquer nova aposta neste jogo"
+        if not respostas:
+            return {"error": incerto, "messages": []}
+        try:
+            corpo = respostas[-1].json()
+        except Exception:
+            return {"error": f"{incerto} (HTTP {respostas[-1].status})", "messages": []}
+        status, det = resultado_envio(corpo)
+        if status == "ERRO":
+            muda = det.upper() in ("LINE_CHANGED", "ODDS_CHANGED", "ODDS_CHANGE")
+            return {"error": f"aposta recusada: {det}" + (" (odds changed)" if muda else ""), "messages": []}
+        if status == "ACCEPTED":
+            return {"error": "", "messages": [f"aceita #{det}"]}
+        if status != "PENDING_ACCEPTANCE":
+            print("      resposta não reconhecida:", json.dumps(corpo)[:500])
+            return {"error": incerto, "messages": []}
+        fim = time.time() + espera_pendente_s
+        while time.time() < fim:
+            its = self._cupom()
+            if its and its[0]["aceita"]:
+                return {"error": "", "messages": [f"aceita #{det}"]}
+            if its and not its[0]["pendente"] and its[0]["erro"]:
+                return {"error": "aposta rejeitada pelo site depois da espera", "messages": []}
+            p.wait_for_timeout(500)
+        # registrada como apostada para não repetir e para contar no limite do dia
+        return {"error": "", "messages": [f"ainda pendente de aceitação #{det}"]}
+
+
+def criar_site(cfg: Config):
+    if cfg.site == "ps3838":
+        return PS3838Site(cfg)
+    from .site import AsianOddsSite
+    return AsianOddsSite(cfg)
