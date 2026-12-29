@@ -41,15 +41,16 @@ const slip = document.querySelector('.SingleBetComponent');
 document.querySelectorAll('a.odds').forEach(a => a.onclick = () => setTimeout(() => {
   slip.innerHTML = `<div class="BetItemComponent" data-id="${window.cfg.id || a.id}">${window.cfg.aviso}
    <div class="remove-icon"></div><span class="odds-info">@<span class="odds"> ${window.cfg.odd}</span></span>
-   <input class="input-stake stake"><span class="min-value">5.00</span><span class="max-value">1,000.00</span>
+   <input class="input-stake stake risk " name="risk"><input class="input-stake stake win " name="win"><span class="min-value">5.00</span><span class="max-value">1,000.00</span>
    <span class="value-max-match">800.00</span></div><button class="place-bet-btn">Place 1 bet</button>`;
   slip.querySelector('.remove-icon').onclick = () => slip.innerHTML = '';
-  const enviar = () => { window.envios++; fetch('http://falso.test/bet-placement/buyV2?uniqueRequestId=1', {method: 'POST'}); };
+  const enviar = () => { window.envios++; window.valor = slip.querySelector('input').value;
+    window.ganho = (slip.querySelector('[name=win]') || {}).value; fetch('http://falso.test/bet-placement/buyV2?uniqueRequestId=1', {method: 'POST'}); };
   slip.querySelector('.place-bet-btn').onclick = () => {
     if (!window.cfg.confirma) return enviar();
-    const d = document.createElement('div'); d.setAttribute('role', 'dialog');
-    d.innerHTML = '<p>Confirm bets</p><button>Cancel</button><button>OK</button>';
-    d.lastChild.onclick = () => { d.remove(); enviar(); }; document.body.append(d); };
+    const d = document.createElement('div'); d.className = 'AlertComponent confirm-alert';
+    d.innerHTML = '<span class="title">Confirm bets</span><button class="okBtn">OK</button><button class="cancelBtn">Cancel</button>';
+    d.querySelector('.okBtn').onclick = () => { d.remove(); enviar(); }; document.body.append(d); };
 }, 50));
 </script>"""
 
@@ -177,6 +178,27 @@ def test_envio_aceito(site, confirma):
     site.open_under_slip(UNDER)
     assert site.place_open_slip(12.5, 1.9) == {"error": "", "messages": ["aceita #9"]}
     assert envios(site) == 1
+    assert site.page.evaluate("[window.valor, window.ganho]") == ["12.50", ""]  # o valor vai no risco, não no ganho
+
+
+def test_formato_com_um_campo_so(site):
+    site.open_under_slip(UNDER)
+    site.page.evaluate("""() => { document.querySelector('[name=win]').remove();
+        const v = document.querySelector('[name=risk]'); v.name = 'stake'; }""")
+    assert site.place_open_slip(10, 1.9)["error"] == ""
+    assert site.page.input_value("[name=stake]") == "10.00"
+
+
+def test_saldo_insuficiente_e_recusa_clara(site):
+    site.resposta = {"errorCode": "INSUFFICIENT_FUNDS", "response": []}
+    site.open_under_slip(UNDER)
+    assert site.place_open_slip(10, 1.9)["error"] == "aposta recusada: INSUFFICIENT_FUNDS"
+
+
+def test_aviso_aberto_impede_envio(site):
+    site.open_under_slip(UNDER)
+    site.page.evaluate("document.body.insertAdjacentHTML('beforeend', '<div class=AlertComponent>Promo</div>')")
+    assert "aviso aberto" in site.place_open_slip(10, 1.9)["error"] and envios(site) == 0
 
 
 def test_nao_envia_com_odd_pior_nem_em_simulacao(site):

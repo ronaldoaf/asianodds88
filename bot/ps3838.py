@@ -11,7 +11,9 @@ Mapa da interface (dez/2026, visão "compact" em inglês):
            período 0 = jogo todo, mercado 3 = gols, lado 3 = Over / 4 = Under, ALT 1 = linha alternativa
   Cupom:   .SingleBetComponent .BetItemComponent[data-id="EVENTO|PERIODO|MERCADO|LADO|ALT|LINHA"]
            .odds-info .odds (odd), .min-value/.max-value (limites), .value-max-match (limite no jogo),
-           input.stake (valor), .place-bet-btn (enviar), .BetItemError (avisos)
+           em odds decimais há dois campos: input.stake[name=risk] (valor apostado) e [name=win] (ganho);
+           nos outros formatos, só input.stake[name=stake]; .place-bet-btn (enviar), .BetItemError (avisos)
+  Avisos:  .AlertComponent (.title, .alert-message, .okBtn); "Confirm bets" aparece se a conta pede confirmação
   Envio:   POST bet-placement/buy...; a resposta traz status ACCEPTED, PENDING_ACCEPTANCE ou PROCESSED_WITH_ERROR.
            O resultado é lido dela, e não só da tela: um aviso antigo de odd no cupom não prova que a aposta falhou.
 
@@ -41,6 +43,7 @@ HOOK_JS = """(() => {
 })();"""
 
 MERCADO_MATCHES = "1|0"
+ALERTA = ".AlertComponent:visible"
 LOGADO = ".AccountInfoComponent"   # topo da página com usuário e saldo; só existe depois do login
 
 # deixa o futebol em Today > Matches; devolve o que clicou ('' se já estava certo)
@@ -176,6 +179,8 @@ def resultado_envio(corpo) -> tuple:
     for o in achados:
         if o["status"].upper() == "PROCESSED_WITH_ERROR":
             return "ERRO", str(o.get("errorCode") or "sem código")
+    if isinstance(corpo, dict) and corpo.get("errorCode"):  # recusa geral, ex.: INSUFFICIENT_FUNDS
+        return "ERRO", str(corpo["errorCode"])
     return "", ""
 
 
@@ -203,7 +208,10 @@ class PS3838Site:
 
     def stop(self) -> None:
         if self.ctx:
-            self.ctx.close()
+            try:
+                self.ctx.close()
+            except Exception:
+                pass  # a janela já foi fechada pelo usuário
         if self._pw:
             self._pw.stop()
 
@@ -366,7 +374,10 @@ class PS3838Site:
         if len(its) != 1 or its[0]["aceita"] or its[0]["pendente"]:
             return {"error": "cupom não está com exatamente uma seleção nova", "messages": []}
         sel_id = its[0]["id"]
-        campo = p.locator(".SingleBetComponent .BetItemComponent input.stake")
+        if p.locator(ALERTA).count():
+            print("      aviso aberto no site:", " ".join(p.locator(ALERTA).first.inner_text().split())[:300])
+            return {"error": "há um aviso aberto no site: feche-o antes de apostar", "messages": []}
+        campo = p.locator(".SingleBetComponent .BetItemComponent").locator("input.stake[name=risk], input.stake[name=stake]")
         if campo.count() != 1:
             return {"error": "campo de valor não encontrado no cupom", "messages": []}
         campo.fill(f"{amount:.2f}")
@@ -403,11 +414,11 @@ class PS3838Site:
         confirmado = False
         fim = time.time() + espera_s
         while time.time() < fim and not respostas:
-            dlg = p.locator("[role=dialog]:visible")
+            dlg = p.locator(ALERTA)
             if dlg.count() and not confirmado:
                 txt = dlg.first.inner_text().strip()
                 if re.search(r"confirm bet", txt, re.I):
-                    dlg.first.get_by_role("button", name=re.compile(r"^\s*ok\s*$", re.I)).click()
+                    dlg.first.locator(".okBtn").click()
                     confirmado = True
                 else:
                     print("      aviso do site:", " ".join(txt.split())[:300])  # fora do erro: poderia conter "odds"
