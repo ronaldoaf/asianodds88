@@ -19,6 +19,7 @@ FOLGA_S = 5              # os ciclos variam um pouco; sem folga, 179 s esperaria
 MAX_LOTES = 500          # leituras guardadas na memória com o banco fora do ar
 ESPERA_MIN_S, ESPERA_MAX_S = 60, 600
 
+JOGOS = "jogos_ps3838"
 # mercado -> (tabela, coluna da linha, odd do 1º lado, odd do 2º lado)
 TABELAS = {
     "gols": ("odds_ht_gl_ps3838", "gl", "oo", "ou"),
@@ -28,31 +29,67 @@ COMENTARIO = {
     "gols": "PS3838 no intervalo: gl = linha de gols do jogo todo, oo = odd over, ou = odd under",
     "handicap": "PS3838 no intervalo: ah = handicap do mandante a partir do placar atual, oh = odd mandante, oa = odd visitante",
 }
-COMUNS = ("capturado_utc", "evento_id", "liga", "home", "away", "gh", "ga", "vh", "va", "principal")
+DADOS_JOGO = ("liga", "home", "away", "gh", "ga", "vh", "va")
 
 
-def sql_tabela(mercado: str) -> str:
-    tab, linha, o1, o2 = TABELAS[mercado]
-    return f"""CREATE TABLE IF NOT EXISTS `{tab}` (
-  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-  capturado_utc DATETIME NOT NULL,
-  evento_id BIGINT UNSIGNED NOT NULL,
+def sql_tabela_jogos() -> str:
+    return f"""CREATE TABLE IF NOT EXISTS `{JOGOS}` (
+  id BIGINT UNSIGNED NOT NULL PRIMARY KEY COMMENT 'id do evento no PS3838',
+  visto_utc DATETIME NOT NULL COMMENT 'primeira leitura no intervalo',
   liga VARCHAR(150) NOT NULL, home VARCHAR(120) NOT NULL, away VARCHAR(120) NOT NULL,
   gh TINYINT UNSIGNED NOT NULL, ga TINYINT UNSIGNED NOT NULL,
   vh TINYINT UNSIGNED NOT NULL, va TINYINT UNSIGNED NOT NULL,
+  KEY ix_visto (visto_utc)
+) DEFAULT CHARSET=utf8mb4 COMMENT='Jogos do PS3838 lidos no intervalo: gh/ga = placar e vh/va = vermelhos no intervalo'"""
+
+
+def sql_tabela(mercado: str, tab: str = "") -> str:
+    padrao, linha, o1, o2 = TABELAS[mercado]
+    return f"""CREATE TABLE IF NOT EXISTS `{tab or padrao}` (
+  jogo_id BIGINT UNSIGNED NOT NULL COMMENT 'id em {JOGOS}',
+  capturado_utc DATETIME NOT NULL,
+  `{linha}` DECIMAL(5,2) NOT NULL,
   principal TINYINT(1) NOT NULL,
-  `{linha}` DECIMAL(5,2) NOT NULL, `{o1}` DECIMAL(8,3) NOT NULL, `{o2}` DECIMAL(8,3) NOT NULL,
-  UNIQUE KEY uk_leitura (evento_id, capturado_utc, `{linha}`),
-  KEY ix_capturado (capturado_utc)
+  `{o1}` DECIMAL(8,3) NOT NULL, `{o2}` DECIMAL(8,3) NOT NULL,
+  PRIMARY KEY (jogo_id, capturado_utc, `{linha}`)
 ) DEFAULT CHARSET=utf8mb4 COMMENT='{COMENTARIO[mercado]}'"""
 
 
+def sql_insert_jogos() -> str:
+    # o placar e os vermelhos ficam com o último valor visto no intervalo (o site às vezes corrige)
+    return (f"INSERT INTO `{JOGOS}` (id, visto_utc, {', '.join(DADOS_JOGO)}) VALUES ({', '.join(['%s'] * 9)}) "
+            "ON DUPLICATE KEY UPDATE gh=VALUES(gh), ga=VALUES(ga), vh=VALUES(vh), va=VALUES(va)")
+
+
 def sql_insert(mercado: str) -> str:
-    tab, *cols = TABELAS[mercado]
-    nomes = [*COMUNS, *cols]
-    # IGNORE + chave única: reenviar um lote não duplica linhas
-    return (f"INSERT IGNORE INTO `{tab}` ({', '.join(f'`{c}`' for c in nomes)}) "
-            f"VALUES ({', '.join(['%s'] * len(nomes))})")
+    tab, linha, o1, o2 = TABELAS[mercado]
+    # IGNORE + chave primária: reenviar um lote não duplica linhas
+    return (f"INSERT IGNORE INTO `{tab}` (jogo_id, capturado_utc, `{linha}`, principal, `{o1}`, `{o2}`) "
+            "VALUES (%s, %s, %s, %s, %s, %s)")
+
+
+def converter_formato_antigo(cur) -> None:
+    """As primeiras tabelas repetiam os dados do jogo em cada linha. Copia tudo para o formato novo, confere a
+    contagem e só então troca os nomes; a tabela original fica guardada com o final _antiga."""
+    for mercado, (tab, linha, o1, o2) in TABELAS.items():
+        cur.execute("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() "
+                    "AND table_name = %s AND column_name = 'home'", (tab,))
+        if not cur.fetchone()[0]:
+            continue
+        nova = f"{tab}_nova"
+        cur.execute(f"DROP TABLE IF EXISTS `{nova}`")  # sobra de uma conversão interrompida
+        cur.execute(sql_tabela(mercado, nova))
+        cur.execute(f"INSERT IGNORE INTO `{JOGOS}` (id, visto_utc, {', '.join(DADOS_JOGO)}) "
+                    f"SELECT evento_id, capturado_utc, {', '.join(DADOS_JOGO)} FROM `{tab}` ORDER BY capturado_utc")
+        cur.execute(f"INSERT INTO `{nova}` (jogo_id, capturado_utc, `{linha}`, principal, `{o1}`, `{o2}`) "
+                    f"SELECT evento_id, capturado_utc, `{linha}`, principal, `{o1}`, `{o2}` FROM `{tab}`")
+        cur.execute(f"SELECT (SELECT COUNT(*) FROM `{tab}`), (SELECT COUNT(*) FROM `{nova}` n JOIN `{JOGOS}` j ON j.id = n.jogo_id)")
+        antes, depois = cur.fetchone()
+        if antes != depois:
+            raise RuntimeError(f"conversão de {tab}: {antes} linhas viraram {depois}; nada foi trocado")
+        cur.connection.commit()
+        cur.execute(f"RENAME TABLE `{tab}` TO `{tab}_antiga`, `{nova}` TO `{tab}`")
+        print(f"Odds do intervalo: {tab} convertida ({depois} linhas); original guardada em {tab}_antiga")
 
 
 class GravadorOdds:
@@ -107,6 +144,8 @@ class GravadorOdds:
             con = self._conectar()
             try:
                 with con.cursor() as cur:
+                    cur.execute(sql_tabela_jogos())
+                    converter_formato_antigo(cur)
                     for m in TABELAS:
                         cur.execute(sql_tabela(m))
             except Exception:
@@ -115,8 +154,10 @@ class GravadorOdds:
             self._con = con
         n = 0
         with self._con.cursor() as cur:
+            jogos = {o["evento_id"]: (o["evento_id"], quando, *(o[c] for c in DADOS_JOGO)) for o in odds}
+            cur.executemany(sql_insert_jogos(), list(jogos.values()))
             for m in TABELAS:
-                linhas = [(quando, *(o[c] for c in COMUNS[1:]), o["linha"], o["odd1"], o["odd2"])
+                linhas = [(o["evento_id"], quando, o["linha"], o["principal"], o["odd1"], o["odd2"])
                           for o in odds if o["mercado"] == m]
                 if linhas:
                     cur.executemany(sql_insert(m), linhas)

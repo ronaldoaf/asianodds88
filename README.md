@@ -50,11 +50,13 @@ Com `MYSQL_HOST`, `MYSQL_USER` e `MYSQL_PASS` no ambiente ou no `.env` (`MYSQL_D
 o bot no PS3838 grava as odds dos jogos que estão no intervalo, com as linhas que a grade mostrar: uma vez quando o jogo
 entra no intervalo e depois a cada 3 minutos (`INTERVALO_S`), o que dá umas 5 leituras por jogo.
 As tabelas são criadas na primeira gravação (`bot/odds_db.py`):
+- `jogos_ps3838`: um registro por jogo, com `id` (evento no PS3838), `visto_utc` (primeira leitura), liga, times, placar
+  (`gh`, `ga`) e vermelhos (`vh`, `va`) no intervalo;
 - `odds_ht_gl_ps3838`: `gl` linha de gols do jogo todo, `oo` odd over, `ou` odd under;
 - `odds_ht_ah_ps3838`: `ah` handicap do mandante contado a partir do placar atual, `oh` odd mandante, `oa` odd visitante.
 
-Nas duas: `capturado_utc` (UTC), `evento_id` do PS3838, liga, times, placar (`gh`, `ga`), vermelhos (`vh`, `va`) e
-`principal` (1 = linha principal, 0 = alternativa). Falha no banco só gera aviso: não atrasa nem impede apostas.
+Nas de odds: `jogo_id`, `capturado_utc` (UTC) e `principal` (1 = linha principal, 0 = alternativa). Tabelas no formato
+antigo são convertidas na primeira conexão, e a original fica com o final `_antiga`. Falha no banco só gera aviso: não atrasa nem impede apostas.
 
 ## Pontos de atenção
 - O modelo foi treinado com odds da Bet365; as da Pinnacle tendem a ser maiores e inflar o índice. Rode em simulação e

@@ -294,8 +294,10 @@ class _Banco:
     __exit__ = lambda self, *a: None  # noqa: E731
     close = lambda self: None  # noqa: E731
 
-    def execute(self, sql):
+    def execute(self, sql, args=None):
         self.sql.append(sql)
+
+    fetchone = lambda self: (0,)  # noqa: E731  (nenhuma tabela no formato antigo)
 
     def executemany(self, sql, linhas):
         assert all(sql.count("%s") == len(x) for x in linhas)
@@ -314,9 +316,10 @@ def test_gravador_grava_e_tenta_de_novo(monkeypatch):
     while not b.commits and time.time() < fim:
         time.sleep(0.02)
     g.fechar()
-    assert not g._t.is_alive() and b.commits == 1 and len(b.sql) == 2
-    assert ("odds_ht_gl_ps3838", "1970-01-01 00:00:00", 5, "L", "A", "B", 1, 0, 0, 1, 1, 2.25, 1.751, 2.09) in b.linhas
-    assert len(b.linhas) == 3
+    assert not g._t.is_alive() and b.commits == 1 and sum("CREATE TABLE" in x for x in b.sql) == 3
+    assert b.linhas[0] == ("jogos_ps3838", 5, "1970-01-01 00:00:00", "L", "A", "B", 1, 0, 0, 1)
+    assert ("odds_ht_gl_ps3838", 5, "1970-01-01 00:00:00", 2.25, 1, 1.751, 2.09) in b.linhas
+    assert len(b.linhas) == 4
 
 
 def test_grava_a_cada_3_minutos_por_jogo():
