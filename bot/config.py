@@ -26,9 +26,24 @@ def _get(name, default, cast):
     return cast(v)
 
 
+def _ler_env(path: Path) -> dict:
+    """Pares CHAVE=VALOR de um .env separado, sem colocá-los no ambiente."""
+    d = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            k, sep, v = line.strip().partition("=")
+            if sep and not k.startswith("#"):
+                v = v.strip()
+                d[k.strip()] = v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'" else v
+    return d
+
+
 @dataclass
 class Config:
     # site
+    site: str = "asianodds"             # "asianodds" ou "ps3838"
+    ps_url: str = "https://www.ps3838.com/en/sports/soccer"
+    ps_env: str = "ps3838/.env"         # LOGIN e PASSWORD do PS3838
     user: str = ""
     password: str = ""
     profile_dir: str = "perfil-chrome"
@@ -57,10 +72,11 @@ class Config:
     estado_arquivo: str = "estado.json"
 
     @classmethod
-    def load(cls) -> "Config":
+    def load(cls, site: str = "") -> "Config":
         _load_dotenv()
         d = cls()
         env = {
+            "site": ("SITE", str), "ps_url": ("PS_URL", str), "ps_env": ("PS_ENV", str),
             "user": ("AO_USER", str), "password": ("AO_PASS", str), "profile_dir": ("AO_PROFILE_DIR", str),
             "headless": ("AO_HEADLESS", bool), "bookie": ("AO_BOOKIE", str),
             "licenca": ("APOSTEME_LICENCA", str), "usuario": ("APOSTEME_USUARIO", str),
@@ -79,4 +95,10 @@ class Config:
         for attr, (name, cast) in env.items():
             setattr(d, attr, _get(name, getattr(d, attr), cast))
         d.bookie = d.bookie.upper()
+        d.site = (site or d.site).strip().lower()
+        if d.site not in ("asianodds", "ps3838"):
+            raise SystemExit(f"SITE inválido: {d.site} (use asianodds ou ps3838)")
+        if d.site == "ps3838":
+            cred = _ler_env(Path(d.ps_env))
+            d.user, d.password, d.bookie = cred.get("LOGIN", ""), cred.get("PASSWORD", ""), "PS3838"
         return d

@@ -3,27 +3,28 @@
 Uso:
   python -m bot.aposta_teste "San Juan"            # mostra o cupom e NÃO aposta
   python -m bot.aposta_teste "San Juan" --apostar   # pede confirmação digitada e aposta o mínimo da casa
-Opções: --linha 4.25  (padrão: maior linha de gols da partida)   --valor 5  (padrão: mínimo da casa)
+Opções: --linha 4.25  (padrão: maior linha de gols da partida)   --valor 5  (padrão: mínimo da casa)   --site ps3838
 """
 import argparse
 import json
 import time
 
 from .config import Config
-from .site import AsianOddsSite
+from .ps3838 import criar_site
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("jogo", help="parte do nome de um dos times, como aparece na AsianOdds")
+    ap.add_argument("jogo", help="parte do nome de um dos times, como aparece no site")
     ap.add_argument("--linha", type=float, default=None)
     ap.add_argument("--valor", type=float, default=None)
     ap.add_argument("--apostar", action="store_true")
+    ap.add_argument("--site", choices=("asianodds", "ps3838"), default="")
     a = ap.parse_args()
 
-    cfg = Config.load()
+    cfg = Config.load(a.site)
     cfg.simulacao = True  # só libera depois da confirmação digitada
-    site = AsianOddsSite(cfg)
+    site = criar_site(cfg)
     site.start()
     try:
         time.sleep(5)  # deixa o feed encher
@@ -59,7 +60,7 @@ def main():
         print("Erro no cupom:", r["error"] or "(nenhum)")
         print("Mensagens do site depois do envio:")
         for m in r["messages"]:
-            print(json.dumps(m["msg"], ensure_ascii=False)[:600])
+            print(json.dumps(m["msg"] if isinstance(m, dict) else m, ensure_ascii=False)[:600])
         site.close_slip()
         print("Confira em Pending Bets / My Bets se apareceu o ID da transação.")
         input("Enter para fechar o navegador...")
