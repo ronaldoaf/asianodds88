@@ -57,6 +57,14 @@ MENU_JS = """(id) => {
 ATIVO_JS = """() => { const m = document.querySelector('.SportMenuItemComponent.sp29 .market.selected');
   return m ? m.dataset.id : null; }"""
 
+# o que está na tela, para achar diferenças entre a conta logada e a visão de visitante (sem dados da conta)
+DIAG_JS = """() => JSON.stringify({ caminho: location.pathname,
+  visao: localStorage.getItem('view'), titulo: ((document.querySelector('#oddspage .title') || {}).innerText || ''),
+  itens: [...document.querySelectorAll('div, a, li, span, button')]
+    .filter(e => !e.childElementCount && /^(matches|team totals)$/i.test(e.textContent.trim())).slice(0, 6)
+    .map(e => [e, e.parentElement, e.parentElement.parentElement]
+      .map(x => x.tagName + '.' + x.className + (x.dataset.id ? '[' + x.dataset.id + ']' : '')).join(' < ')) })"""
+
 # uma linha por par Over/Under do jogo todo, de cada jogo ao vivo
 GRADE_JS = """() => {
   const out = [];
@@ -229,6 +237,10 @@ class PS3838Site:
             self._login_auto_falhou = False
             p.goto(self.cfg.ps_url, wait_until="domcontentloaded", timeout=60000)
         try:
+            self.only_live()  # logo ao abrir, antes de esperar os jogos
+        except RuntimeError as e:
+            print("AVISO:", e)  # cada ciclo confere de novo e não aposta enquanto não estiver certo
+        try:
             p.wait_for_selector(".odds-container-live table.events", state="attached", timeout=30000)
         except PWTimeout:
             print("Aviso: nenhum jogo ao vivo na grade em 30 s; seguindo.")
@@ -240,6 +252,10 @@ class PS3838Site:
         """Garante futebol > Today > Matches (o site pode abrir em outro mercado, como Team Totals).
         Roda a cada ciclo; a leitura da grade já se limita ao bloco ao vivo. True se mudou algo."""
         p, mudou = self.page, False
+        try:
+            p.wait_for_selector(".SportMenuItemComponent.sp29 .market[data-id]", state="attached", timeout=15000)
+        except PWTimeout:
+            print("AVISO: não achei o menu de futebol (Matches / Team Totals) na página:", p.evaluate(DIAG_JS))
         for _ in range(4):
             clicou = p.evaluate(MENU_JS, MERCADO_MATCHES)
             if not clicou:
@@ -249,7 +265,10 @@ class PS3838Site:
             p.wait_for_timeout(2500)  # a grade recarrega depois do clique
         ativo = p.evaluate(ATIVO_JS)
         if ativo not in (None, MERCADO_MATCHES):
-            raise RuntimeError(f"não consegui selecionar Matches no menu (ativo: {ativo})")
+            raise RuntimeError(f"não consegui selecionar Matches no menu (ativo: {ativo}) {p.evaluate(DIAG_JS)}")
+        titulo = p.evaluate("() => (document.querySelector('#oddspage .title') || {}).innerText || ''")
+        if re.search(r"team totals", titulo, re.I):
+            raise RuntimeError(f"a grade continua em Team Totals: {p.evaluate(DIAG_JS)}")
         return mudou
 
     def is_logged_out(self) -> bool:

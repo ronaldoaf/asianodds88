@@ -128,6 +128,14 @@ def test_menu_travado_em_team_totals_da_erro(site):
         site.only_live()
 
 
+def test_sem_menu_avisa(site, capsys, monkeypatch):
+    site.page.evaluate("document.querySelector('.SportMenuItemComponent').remove()")
+    espera = site.page.wait_for_selector
+    monkeypatch.setattr(site.page, "wait_for_selector", lambda s, **k: espera(s, **{**k, "timeout": 200}))
+    assert site.only_live() is False
+    assert "não achei o menu" in capsys.readouterr().out
+
+
 def test_visitante_nao_usa_odds(site):
     site.page.evaluate("document.querySelector('.dropdown-wrapper').remove()")
     with pytest.raises(RuntimeError):
