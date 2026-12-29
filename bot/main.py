@@ -240,10 +240,22 @@ def gravar_odds_intervalo(site, gravador) -> None:
     """Lê as odds dos jogos no intervalo e manda para o MySQL. Qualquer falha aqui só gera aviso."""
     if not gravador:
         return
+    pedidas: dict = {}
     try:
-        odds = gravador.adicionar(site.odds_intervalo())
+        no_intervalo = site.odds_intervalo()
+        odds = gravador.adicionar(no_intervalo)
         if odds:
             print(f"   odds do intervalo: {len({o['evento_id'] for o in odds})} jogo(s), {len(odds)} linha(s)")
+        pedidas = gravador.secoes_pendentes(no_intervalo)
+        if not pedidas:
+            return
+        t0, lidas = time.time(), {}
+        try:
+            lidas = site.odds_secao(pedidas)
+        finally:
+            gravador.adicionar_secoes(pedidas, lidas)
+        print("   " + ", ".join(f"{s}: {len({o['evento_id'] for o in lidas.get(s, [])})} de {len(j)} jogo(s)"
+                                for s, j in pedidas.items()) + f" ({time.time() - t0:.0f} s)")
     except Exception as e:
         print("AVISO: não li as odds do intervalo:", str(e).splitlines()[0] if str(e) else type(e).__name__)
 

@@ -12,7 +12,7 @@ from bot import main as m
 from bot import odds_db
 from bot.config import Config
 from bot.modelo import calc_index
-from bot.ps3838 import PS3838Site, linhas_da_grade, mesma_selecao, minuto, numero, odds_do_intervalo, resultado_envio
+from bot.ps3838 import PS3838Site, linhas_da_grade, mesma_selecao, minuto, numero, juntar_ao_jogo, odds_do_intervalo, resultado_envio
 
 UNDER = "77|0|3|4|0|2.25"
 ALT = "77|0|3|4|1|2.5"
@@ -31,6 +31,8 @@ PAGINA = """<div class="AccountInfoComponent"><div class="balance"><span class="
 <div class="odds"><a class="odds" id="77|0|3|4|1|2.5"><p>u</p><span>1.617</span></a><div class="style-lock lock-hidden"></div></div>
 <div class="odds"><a class="odds" id="77|0|3|3|1|2"><p>2</p><span>1.5</span></a><div class="style-lock"></div></div>
 <div class="odds"><a class="odds" id="77|1|3|4|0|1"><p>u</p><span>1.8</span></a></div>
+<div class="odds"><a class="odds" id="77|0|4|5|0|1.5"><p>o</p><span>1.7</span></a></div>
+<div class="odds"><a class="odds" id="77|0|4|6|0|1.5"><p>u</p><span>2.1</span></a></div>
 <div class="odds"><a class="odds" id="77|0|2|1|0|0.5"><p>0.5</p><span>1.7</span></a></div>
 </td></tr></table></div></div><div class="SingleBetComponent"></div>
 <script>
@@ -69,6 +71,7 @@ def nav():
 def site(nav):
     ctx = nav.new_context()
     s = PS3838Site(Config(site="ps3838", bookie="PS3838", simulacao=False))
+    s.ctx = ctx
     s.page = ctx.new_page()
     s.resposta = {"response": [{"status": "ACCEPTED", "wagerId": 9}]}
 
@@ -297,8 +300,6 @@ class _Banco:
     def execute(self, sql, args=None):
         self.sql.append(sql)
 
-    fetchone = lambda self: (0,)  # noqa: E731  (nenhuma tabela no formato antigo)
-
     def executemany(self, sql, linhas):
         assert all(sql.count("%s") == len(x) for x in linhas)
         self.linhas += [(sql.split("`")[1], *x) for x in linhas]
@@ -316,8 +317,8 @@ def test_gravador_grava_e_tenta_de_novo(monkeypatch):
     while not b.commits and time.time() < fim:
         time.sleep(0.02)
     g.fechar()
-    assert not g._t.is_alive() and b.commits == 1 and sum("CREATE TABLE" in x for x in b.sql) == 3
-    assert b.linhas[0] == ("jogos_ps3838", 5, "1970-01-01 00:00:00", "L", "A", "B", 1, 0, 0, 1)
+    assert not g._t.is_alive() and b.commits == 1 and sum("CREATE TABLE" in x for x in b.sql) == 6
+    assert b.linhas[0] == ("jogos_ps3838", 5, "1970-01-01 00:00:00", "L", "A", "B", 1, 0, 0, 1, None, None)
     assert ("odds_ht_gl_ps3838", 5, "1970-01-01 00:00:00", 2.25, 1, 1.751, 2.09) in b.linhas
     assert len(b.linhas) == 4
 
@@ -330,6 +331,76 @@ def test_grava_a_cada_3_minutos_por_jogo():
     assert vezes == [0, 180, 360, 540, 720]
     outro = [{**o, "evento_id": 6} for o in odds]
     assert g.adicionar(odds + outro, quando=1000 + 750) == outro  # cada jogo tem o seu relógio
+    g.fechar()
+
+
+# ids e formatos copiados do site (29/12/2026): em corners o jogo tem outro id e o placar é o de escanteios
+JOGO_TT = {**JOGO_HT, "odds": [["5|0|4|5|0|3.5", "1.495"], ["5|0|4|6|0|3.5", "2.600"],
+                               ["5|0|5|7|1|0.5", "1.680"], ["5|0|5|8|1|0.5", "2.180"], ["5|0|3|3|0|2", "1.9"], ["5|0|3|4|0|2", "1.9"]]}
+JOGO_ESC = {**JOGO_HT, "evento": "9", "liga": "L Corners", "placar": "2-4", "odds": [
+    ["9|0|2|0|0|-3.5", "2.020"], ["9|0|2|1|0|3.5", "1.775"], ["9|0|3|3|0|8.5", "2.010"], ["9|0|3|4|0|8.5", "1.806"]]}
+
+
+def test_team_totals_e_corners():
+    jogos = odds_do_intervalo([JOGO_HT])
+    tt = juntar_ao_jogo(odds_do_intervalo([JOGO_TT], "team_totals"), jogos, "team_totals")
+    assert [(o["mercado"], o["time"], o["principal"], o["linha"], o["odd1"], o["odd2"]) for o in tt] == \
+        [("gols_time", "H", 1, 3.5, 1.495, 2.6), ("gols_time", "A", 0, 0.5, 1.68, 2.18)]
+    esc = juntar_ao_jogo(odds_do_intervalo([JOGO_ESC], "corners"), jogos, "corners")
+    assert [(o["mercado"], o["linha"], o["odd1"], o["odd2"]) for o in esc] == \
+        [("escanteios_handicap", -3.5, 2.02, 1.775), ("escanteios", 8.5, 2.01, 1.806)]
+    assert all((o["evento_id"], o["liga"], o["gh"], o["ga"], o["ch"], o["ca"]) == (5, "L", 1, 0, 2, 4) for o in esc)
+    # uma seção não aceita a grade da outra (o site troca o título antes das odds)
+    assert odds_do_intervalo([JOGO_HT], "corners") == odds_do_intervalo([JOGO_HT], "team_totals") == []
+    assert odds_do_intervalo([JOGO_ESC]) == []
+    assert juntar_ao_jogo(esc, [{**jogos[0], "home": "Outro"}], "corners") == []
+
+
+def test_grava_secoes_com_lado_e_escanteios():
+    b, jogos = _Banco(), odds_do_intervalo([JOGO_HT])
+    g = odds_db.GravadorOdds(b.conectar)
+    g.adicionar_secoes({"team_totals": jogos[:1], "corners": jogos[:1]}, {
+        "team_totals": juntar_ao_jogo(odds_do_intervalo([JOGO_TT], "team_totals"), jogos, "team_totals"),
+        "corners": juntar_ao_jogo(odds_do_intervalo([JOGO_ESC], "corners"), jogos, "corners")}, quando=0)
+    g.fechar()
+    t = "1970-01-01 00:00:00"
+    assert b.linhas == [("jogos_ps3838", 5, t, "L", "A", "B", 1, 0, 0, 1, 2, 4),
+                        ("odds_ht_tt_ps3838", 5, t, 3.5, 1, 1.495, 2.6, "H"), ("odds_ht_tt_ps3838", 5, t, 0.5, 0, 1.68, 2.18, "A"),
+                        ("odds_ht_esc_gl_ps3838", 5, t, 8.5, 1, 2.01, 1.806), ("odds_ht_esc_ah_ps3838", 5, t, -3.5, 1, 2.02, 1.775)]
+
+
+def test_secoes_uma_vez_por_jogo_e_no_maximo_3_tentativas():
+    g = odds_db.GravadorOdds(_Banco().conectar)
+    jogos = odds_do_intervalo([JOGO_HT])
+    tt = juntar_ao_jogo(odds_do_intervalo([JOGO_TT], "team_totals"), jogos, "team_totals")
+    pedidos = []
+    for t in range(1000, 1900, 30):  # corners nunca aparece
+        p = g.secoes_pendentes(jogos, quando=t)
+        if p:
+            pedidos.append((t - 1000, sorted(p)))
+            g.adicionar_secoes(p, {"team_totals": tt} if "team_totals" in p else {}, quando=t)
+    assert pedidos == [(0, ["corners", "team_totals"]), (120, ["corners"]), (240, ["corners"])]
+    assert g.secoes_pendentes([], quando=5000) == {}
+    g.fechar()
+
+
+def test_secao_em_outra_aba_nao_mexe_na_das_apostas(site):
+    site.cfg.ps_url = "http://falso.test/"
+    site.only_live()
+    antes = site.page.evaluate("window.marca = 1; document.querySelector('.selected').innerText")
+    r = site.odds_secao({s: site.odds_intervalo() for s in ("team_totals", "corners")})
+    assert [(o["evento_id"], o["time"], o["linha"], o["odd1"], o["odd2"]) for o in r["team_totals"]] == [(77, "H", 1.5, 1.7, 2.1)]
+    assert r["corners"] == []  # o site falso não oferece Corners
+    assert len(site.ctx.pages) == 1 and envios(site) == 0
+    assert site.page.evaluate("[window.marca, document.querySelector('.selected').innerText]") == [1, antes]
+
+
+def test_falha_na_secao_nao_derruba_o_ciclo(site, monkeypatch, capsys):
+    g = odds_db.GravadorOdds(_Banco().conectar)
+    monkeypatch.setattr(site, "odds_secao", lambda p: 1 / 0)
+    m.gravar_odds_intervalo(site, g)
+    assert "AVISO" in capsys.readouterr().out
+    assert g.secoes_pendentes(site.odds_intervalo()) == {}  # não tenta de novo no ciclo seguinte
     g.fechar()
 
 

@@ -53,10 +53,15 @@ As tabelas são criadas na primeira gravação (`bot/odds_db.py`):
 - `jogos_ps3838`: um registro por jogo, com `id` (evento no PS3838), `visto_utc` (primeira leitura), liga, times, placar
   (`gh`, `ga`) e vermelhos (`vh`, `va`) no intervalo;
 - `odds_ht_gl_ps3838`: `gl` linha de gols do jogo todo, `oo` odd over, `ou` odd under;
-- `odds_ht_ah_ps3838`: `ah` handicap do mandante contado a partir do placar atual, `oh` odd mandante, `oa` odd visitante.
+- `odds_ht_ah_ps3838`: `ah` handicap do mandante contado a partir do placar atual, `oh` odd mandante, `oa` odd visitante;
+- `odds_ht_tt_ps3838`: gols de cada time (Team Totals), com `lado` H (mandante) ou A (visitante), `gl`, `oo` e `ou`;
+- `odds_ht_esc_gl_ps3838` e `odds_ht_esc_ah_ps3838`: total e handicap de escanteios (Corners), com as mesmas colunas de gols.
 
-Nas de odds: `jogo_id`, `capturado_utc` (UTC) e `principal` (1 = linha principal, 0 = alternativa). Tabelas no formato
-antigo são convertidas na primeira conexão, e a original fica com o final `_antiga`. Falha no banco só gera aviso: não atrasa nem impede apostas.
+Team Totals e Corners são lidos uma vez por jogo, em uma segunda aba que abre por alguns segundos depois das apostas do
+ciclo; a aba das apostas não sai de Matches. Se o jogo ainda não estiver na seção, o bot tenta até 3 vezes. Os escanteios
+do 1º tempo ficam em `ch` e `ca` da `jogos_ps3838` (vazios se o jogo não tem Corners).
+
+Nas de odds: `jogo_id`, `capturado_utc` (UTC) e `principal` (1 = linha principal, 0 = alternativa). Falha no banco só gera aviso: não atrasa nem impede apostas.
 
 ## Pontos de atenção
 - O modelo foi treinado com odds da Bet365; as da Pinnacle tendem a ser maiores e inflar o índice. Rode em simulação e

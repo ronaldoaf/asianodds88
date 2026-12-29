@@ -169,33 +169,61 @@ def linhas_da_grade(jogos: List[dict]) -> List[Line]:
     return out
 
 
-def odds_do_intervalo(jogos: List[dict]) -> List[dict]:
+# seção -> {(mercado do site, lado do site): (mercado gravado, lado do par, time)}
+LADOS = {
+    "matches": {("3", "3"): ("gols", 0, ""), ("3", "4"): ("gols", 1, ""),
+                ("2", "0"): ("handicap", 0, ""), ("2", "1"): ("handicap", 1, "")},
+    "team_totals": {("4", "5"): ("gols_time", 0, "H"), ("4", "6"): ("gols_time", 1, "H"),
+                    ("5", "7"): ("gols_time", 0, "A"), ("5", "8"): ("gols_time", 1, "A")},
+    "corners": {("3", "3"): ("escanteios", 0, ""), ("3", "4"): ("escanteios", 1, ""),
+                ("2", "0"): ("escanteios_handicap", 0, ""), ("2", "1"): ("escanteios_handicap", 1, "")},
+}
+# seções lidas em uma aba à parte: id no menu e o que prova que a grade já trocou (o título troca antes das odds)
+SECOES = {
+    "team_totals": ("100|0", """() => !!document.querySelector(
+        '.odds-container-live a.odds[id*="|0|4|5|"], .odds-container-live a.odds[id*="|0|5|7|"]')"""),
+    "corners": ("106|0", """() => [...document.querySelectorAll('.odds-container-live [data-league-name]')]
+        .some(e => /corners/i.test(e.dataset.leagueName))"""),
+}
+
+
+def odds_do_intervalo(jogos: List[dict], secao: str = "matches") -> List[dict]:
     """Uma entrada por linha com os dois lados abertos. No handicap, linha = handicap do mandante: o site guarda
-    no id a linha de cada lado (mandante -0.25 / visitante 0.25), então a do visitante é invertida para formar o par."""
+    no id a linha de cada lado (mandante -0.25 / visitante 0.25), então a do visitante é invertida para formar o par.
+    Em corners, o id do jogo é outro e o placar (gh, ga) é o de escanteios: ver juntar_ao_jogo."""
     out = []
     for j in jogos:
         m = re.match(r"\s*(\d+)\s*-\s*(\d+)", j["placar"])
-        if not m or re.search(r"corner|booking", j["liga"], re.I):
+        if not m or re.search(r"booking", j["liga"], re.I) or bool(re.search(r"corner", j["liga"], re.I)) != (secao == "corners"):
             continue
         pares: dict = {}
         for id_, odd in j["odds"]:
             p = id_.split("|")
-            if len(p) != 6 or p[0] != j["evento"] or p[1] != "0" or not parse_odd(odd):
+            if len(p) != 6 or p[0] != j["evento"] or p[1] != "0" or not parse_odd(odd) or (p[2], p[3]) not in LADOS[secao]:
                 continue
-            if p[2] == "3" and p[3] in "34":
-                mercado, lado, linha = "gols", int(p[3]) - 3, float(p[5])
-            elif p[2] == "2" and p[3] in "01":
-                mercado, lado = "handicap", int(p[3])
-                linha = float(p[5]) * (-1 if lado else 1) + 0.0  # + 0.0 evita -0.0
-            else:
-                continue
-            pares.setdefault((mercado, p[4], linha), {})[lado] = parse_odd(odd)
-        for (mercado, alt, linha), lados in pares.items():
+            mercado, lado, time_ = LADOS[secao][p[2], p[3]]
+            linha = float(p[5]) * (-1 if lado and "handicap" in mercado else 1) + 0.0  # + 0.0 evita -0.0
+            pares.setdefault((mercado, time_, p[4], linha), {})[lado] = parse_odd(odd)
+        for (mercado, time_, alt, linha), lados in pares.items():
             if len(lados) == 2:
                 out.append({"evento_id": int(j["evento"]), "liga": j["liga"], "home": j["home"], "away": j["away"],
                             "gh": int(m.group(1)), "ga": int(m.group(2)), "vh": j["vh"], "va": j["va"],
-                            "mercado": mercado, "principal": int(alt == "0"), "linha": linha,
+                            "mercado": mercado, "time": time_, "principal": int(alt == "0"), "linha": linha,
                             "odd1": lados[0], "odd2": lados[1]})
+    return out
+
+
+def juntar_ao_jogo(odds: List[dict], jogos: List[dict], secao: str) -> List[dict]:
+    """Troca os dados de cada odd de uma seção pelos do mesmo jogo em Matches (mesmos times e liga), guardando os
+    escanteios em ch/ca. Descarta o que não for de um dos jogos pedidos."""
+    chave = lambda o: (o["home"], o["away"], re.sub(r"\s*corners\s*$", "", o["liga"], flags=re.I))  # noqa: E731
+    por_nome = {chave(j): j for j in jogos}
+    out = []
+    for o in odds:
+        j = por_nome.get(chave(o))
+        if j:
+            esc = {"ch": o["gh"], "ca": o["ga"]} if secao == "corners" else {}
+            out.append({**o, **{k: j[k] for k in ("evento_id", "liga", "gh", "ga", "vh", "va")}, **esc})
     return out
 
 
@@ -354,6 +382,36 @@ class PS3838Site:
         if not self._logado():
             raise RuntimeError("PS3838 sem login: não uso as odds de visitante (atrasadas)")
         return odds_do_intervalo(self.page.evaluate(INTERVALO_JS))
+
+    def odds_secao(self, jogos_por_secao: dict) -> dict:
+        """{seção: jogos de odds_intervalo} -> {seção: odds}. Usa uma segunda aba da mesma sessão, fechada no fim:
+        a aba das apostas nunca sai de Matches. Uma seção que falha não aparece no resultado."""
+        out: dict = {}
+        p = self.ctx.new_page()
+        try:
+            p.goto(self.cfg.ps_url, wait_until="domcontentloaded", timeout=20000)
+            p.wait_for_selector(LOGADO, state="attached", timeout=10000)  # visitante vê odds atrasadas
+            p.wait_for_selector(".SportMenuItemComponent.sp29 .market[data-id]", state="attached", timeout=10000)
+            for secao, jogos in jogos_por_secao.items():
+                menu, pronta = SECOES[secao]
+                if not p.locator(f'.SportMenuItemComponent.sp29 .market[data-id="{menu}"]').count():
+                    out[secao] = []  # hoje o site não oferece essa seção
+                    continue
+                try:
+                    for _ in range(4):
+                        if not p.evaluate(MENU_JS, menu):
+                            break
+                        p.wait_for_timeout(300)
+                    p.wait_for_function(pronta, timeout=8000)
+                    p.wait_for_timeout(500)
+                    out[secao] = juntar_ao_jogo(odds_do_intervalo(p.evaluate(INTERVALO_JS), secao), jogos, secao)
+                except PWTimeout:
+                    print(f"   {secao}: a seção não mostrou jogos ao vivo")
+            p.evaluate(MENU_JS, MERCADO_MATCHES)  # o site lembra a última seção: deixa em Matches
+            p.wait_for_timeout(300)
+        finally:
+            p.close()
+        return out
 
     def line_on_screen(self, lid: str) -> bool:
         return bool(self.page.evaluate("(id) => !!document.getElementById(id)", lid))
