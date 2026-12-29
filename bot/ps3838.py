@@ -41,6 +41,7 @@ HOOK_JS = """(() => {
 })();"""
 
 MERCADO_MATCHES = "1|0"
+LOGADO = ".AccountInfoComponent"   # topo da página com usuário e saldo; só existe depois do login
 
 # deixa o futebol em Today > Matches; devolve o que clicou ('' se já estava certo)
 MENU_JS = """(id) => {
@@ -211,18 +212,18 @@ class PS3838Site:
         self.ensure_logged_in()
 
     def _logado(self) -> bool:
-        return self.page.locator(".dropdown-wrapper.balance").count() > 0
+        return self.page.locator(LOGADO).count() > 0
 
     def _espera_logado(self, segundos: float) -> bool:
         try:
-            self.page.wait_for_selector(".dropdown-wrapper.balance", state="attached", timeout=segundos * 1000)
+            self.page.wait_for_selector(LOGADO, state="attached", timeout=segundos * 1000)
             return True
         except PWTimeout:
             return False
 
     def ensure_logged_in(self, wait_manual_s: int = 300) -> None:
         p = self.page
-        p.wait_for_selector(".dropdown-wrapper.balance, #loginId", state="attached", timeout=60000)
+        p.wait_for_selector(f"{LOGADO}, #loginId", state="attached", timeout=60000)
         if not self._logado():
             # Uma única tentativa automática por execução: repetir login recusado pode bloquear a conta.
             if self.cfg.user and self.cfg.password and not self._login_auto_falhou:
@@ -293,17 +294,24 @@ class PS3838Site:
         return bool(self.page.evaluate("(id) => !!document.getElementById(id)", lid))
 
     def read_credit(self) -> float:
-        """Saldo disponível no topo da página; 0 se não conseguir ler (o bot então não aposta)."""
+        """Saldo disponível no topo da página; 0 se não conseguir ler (o bot então não aposta).
+        Há dois desenhos: conta comum (.balance .total) e conta com bônus (.dropdown-wrapper.balance)."""
         p = self.page
-        if p.locator(".dropdown-wrapper.balance .balance-hidden").count():
-            try:  # saldo oculto ("....."): usa o próprio botão de olho do site
+        bonus = p.locator(".dropdown-wrapper.balance").count() > 0
+        try:  # saldo oculto ("....."): usa o próprio botão de olho do site
+            if bonus and p.locator(".dropdown-wrapper.balance .balance-hidden").count():
                 p.locator(".dropdown-wrapper.balance .balance-detail").first.click(timeout=5000)
                 p.locator(".balance-total .icon-eye-blind-dark").first.click(timeout=5000)
                 p.locator(".dropdown-wrapper.balance .balance-detail").first.click(timeout=5000)
-            except Exception:
-                return 0.0
-        vis = p.locator(".dropdown-wrapper.balance .balance-visible")
-        return (numero(vis.first.inner_text()) or 0.0) if vis.count() else 0.0
+            elif p.locator(".AccountInfoComponent .balance .icon-eye-blind").count():
+                p.locator(".AccountInfoComponent .balance .icon-eye-blind").first.click(timeout=5000)
+                p.wait_for_selector(".AccountInfoComponent .balance .icon-eye", timeout=5000)
+        except Exception:
+            return 0.0
+        vis = p.locator(".dropdown-wrapper.balance .balance-visible" if bonus else ".AccountInfoComponent .balance .total")
+        if not vis.count() or vis.locator(".hiddenNumber").count():
+            return 0.0
+        return numero(vis.first.inner_text()) or 0.0
 
     # ---------- cupom ----------
     def _cupom(self) -> List[dict]:

@@ -15,7 +15,8 @@ from bot.ps3838 import PS3838Site, linhas_da_grade, mesma_selecao, minuto, numer
 UNDER = "77|0|3|4|0|2.25"
 ALT = "77|0|3|4|1|2.5"
 
-PAGINA = """<div class="dropdown-wrapper balance"><div class="balance-visible"><span>1,234.56 <span>USD</span></span></div></div>
+PAGINA = """<div class="AccountInfoComponent"><div class="balance"><span class="total">1,234.56</span>
+<span class="currency">USD</span><i class="icon-eye"></i></div><div class="loginId"><span>x</span></div></div>
 <div class="SportMenuItemComponent sp29"><div class="market-tab active">Today</div><div class="market-tab">Early</div>
 <div class="market" data-id="1|0">Matches</div><div class="market selected" data-id="100|0">Team Totals</div></div>
 <div id="oddspage"><div class="odds-container-live"><table class="events" id="e77"><tr>
@@ -136,8 +137,23 @@ def test_sem_menu_avisa(site, capsys, monkeypatch):
     assert "não achei o menu" in capsys.readouterr().out
 
 
+def test_saldo_nos_dois_desenhos(site):
+    por = lambda h: site.page.evaluate("(h) => document.querySelector('.AccountInfoComponent').innerHTML = h", h)  # noqa: E731
+    por('<div class="dropdown-wrapper balance"><div class="balance-visible"><span>50.25 <span>USD</span></span></div></div>')
+    assert site._logado() and site.read_credit() == 50.25
+    por("""<div class="balance"><span class="total"><span class="hiddenNumber">.....</span><span>234.56</span></span>
+        <i class="icon-eye-blind" onclick="this.className='icon-eye'; this.previousElementSibling.innerHTML='1,234.56'">o</i></div>""")
+    assert site.read_credit() == 1234.56  # oculto: mostra e lê o valor inteiro, nunca só o final
+
+
+def test_logado_nao_pede_login_e_vai_para_matches(site):
+    site.cfg.ps_url = "http://falso.test/"
+    site.ensure_logged_in(wait_manual_s=1)
+    assert site.page.locator(".selected").inner_text() == "Matches"
+
+
 def test_visitante_nao_usa_odds(site):
-    site.page.evaluate("document.querySelector('.dropdown-wrapper').remove()")
+    site.page.evaluate("document.querySelector('.AccountInfoComponent').remove()")
     with pytest.raises(RuntimeError):
         site.live_lines()
 
