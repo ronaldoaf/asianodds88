@@ -14,7 +14,9 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 BANCO = "u115106482_half"
-MAX_LOTES = 500          # leituras guardadas na memória com o banco fora do ar (umas 4 h a cada 30 s)
+INTERVALO_S = 180        # uma gravação a cada 3 min por jogo e mercado: umas 5 por intervalo
+FOLGA_S = 5              # os ciclos variam um pouco; sem folga, 179 s esperaria mais um ciclo inteiro
+MAX_LOTES = 500          # leituras guardadas na memória com o banco fora do ar
 ESPERA_MIN_S, ESPERA_MAX_S = 60, 600
 
 # mercado -> (tabela, coluna da linha, odd do 1º lado, odd do 2º lado)
@@ -59,6 +61,7 @@ class GravadorOdds:
         self._lotes: deque = deque(maxlen=MAX_LOTES)
         self._acorda, self._fim = threading.Event(), threading.Event()
         self._con = None
+        self._ultima: dict = {}   # (evento, mercado) -> hora da última leitura enfileirada
         self._avisou_ok = False
         self._t = threading.Thread(target=self._loop, name="odds-mysql", daemon=True)
         self._t.start()
@@ -80,12 +83,18 @@ class GravadorOdds:
             host=os.environ["MYSQL_HOST"], user=os.environ["MYSQL_USER"], password=os.environ["MYSQL_PASS"],
             database=banco, charset="utf8mb4", connect_timeout=10, read_timeout=20, write_timeout=20))
 
-    def adicionar(self, odds: List[dict], quando: Optional[float] = None) -> None:
-        """Enfileira uma leitura da grade (saída de PS3838Site.odds_intervalo). Não espera o banco."""
-        if odds:
-            t = datetime.fromtimestamp(time.time() if quando is None else quando, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-            self._lotes.append((t, odds))
+    def adicionar(self, odds: List[dict], quando: Optional[float] = None) -> List[dict]:
+        """Enfileira, sem esperar o banco, a parte da leitura (saída de PS3838Site.odds_intervalo) dos jogos e
+        mercados que não foram gravados nos últimos INTERVALO_S. Devolve o que enfileirou."""
+        agora = time.time() if quando is None else quando
+        self._ultima = {k: t for k, t in self._ultima.items() if agora - t < INTERVALO_S - FOLGA_S}
+        novas = [o for o in odds if (o["evento_id"], o["mercado"]) not in self._ultima]
+        if novas:
+            self._ultima.update({(o["evento_id"], o["mercado"]): agora for o in novas})
+            t = datetime.fromtimestamp(agora, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            self._lotes.append((t, novas))
             self._acorda.set()
+        return novas
 
     def fechar(self, espera_s: float = 15) -> None:
         self._fim.set()

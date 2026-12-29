@@ -47,7 +47,8 @@ python -m pytest tests -q                    # testes com um site falso local
 
 ### Odds do intervalo no MySQL
 Com `MYSQL_HOST`, `MYSQL_USER` e `MYSQL_PASS` no ambiente ou no `.env` (`MYSQL_DB` é opcional, padrão `u115106482_half`),
-o bot no PS3838 grava a cada ciclo as odds dos jogos que estão no intervalo, com as linhas que a grade mostrar.
+o bot no PS3838 grava as odds dos jogos que estão no intervalo, com as linhas que a grade mostrar: uma vez quando o jogo
+entra no intervalo e depois a cada 3 minutos (`INTERVALO_S`), o que dá umas 5 leituras por jogo.
 As tabelas são criadas na primeira gravação (`bot/odds_db.py`):
 - `odds_ht_gl_ps3838`: `gl` linha de gols do jogo todo, `oo` odd over, `ou` odd under;
 - `odds_ht_ah_ps3838`: `ah` handicap do mandante contado a partir do placar atual, `oh` odd mandante, `oa` odd visitante.

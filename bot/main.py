@@ -241,8 +241,7 @@ def gravar_odds_intervalo(site, gravador) -> None:
     if not gravador:
         return
     try:
-        odds = site.odds_intervalo()
-        gravador.adicionar(odds)
+        odds = gravador.adicionar(site.odds_intervalo())
         if odds:
             print(f"   odds do intervalo: {len({o['evento_id'] for o in odds})} jogo(s), {len(odds)} linha(s)")
     except Exception as e:

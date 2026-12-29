@@ -319,6 +319,17 @@ def test_gravador_grava_e_tenta_de_novo(monkeypatch):
     assert len(b.linhas) == 3
 
 
+def test_grava_a_cada_3_minutos_por_jogo():
+    g = odds_db.GravadorOdds(_Banco().conectar)
+    odds = odds_do_intervalo([JOGO_HT])
+    # ciclos de ~30 s durante 15 min
+    vezes = [t for t in range(0, 900, 30) if g.adicionar(odds, quando=1000 + t + (t % 60) / 30)]
+    assert vezes == [0, 180, 360, 540, 720]
+    outro = [{**o, "evento_id": 6} for o in odds]
+    assert g.adicionar(odds + outro, quando=1000 + 750) == outro  # cada jogo tem o seu relógio
+    g.fechar()
+
+
 def test_sem_credenciais_fica_desligado(monkeypatch, capsys):
     for n in ("MYSQL_HOST", "MYSQL_USER", "MYSQL_PASS"):
         monkeypatch.delenv(n, raising=False)
