@@ -16,6 +16,7 @@ from .casamento import Casador
 from .config import Config
 from .modelo import calc_index, perc_banca
 from .models import parse_line
+from .odds_db import GravadorOdds
 from .ps3838 import criar_site
 from .stats import fetch_stats
 from .strategy import Candidato, avaliar
@@ -235,6 +236,19 @@ def ciclo(site, cfg: Config, est: Estado, casador: Casador):
     est.save()
 
 
+def gravar_odds_intervalo(site, gravador) -> None:
+    """Lê as odds dos jogos no intervalo e manda para o MySQL. Qualquer falha aqui só gera aviso."""
+    if not gravador:
+        return
+    try:
+        odds = site.odds_intervalo()
+        gravador.adicionar(odds)
+        if odds:
+            print(f"   odds do intervalo: {len({o['evento_id'] for o in odds})} jogo(s), {len(odds)} linha(s)")
+    except Exception as e:
+        print("AVISO: não li as odds do intervalo:", str(e).splitlines()[0] if str(e) else type(e).__name__)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--site", choices=("asianodds", "ps3838"), default="", help="padrão: SITE do .env, ou asianodds")
@@ -249,6 +263,7 @@ def main() -> None:
     est = Estado(cfg.estado_arquivo)
     casador = Casador(minimo=cfg.jaro_minimo)
     site = criar_site(cfg)
+    gravador = GravadorOdds.do_ambiente() if cfg.site == "ps3838" else None
     site.start()
     t_reload = time.time()
     try:
@@ -260,7 +275,10 @@ def main() -> None:
                     site.reload()
                     t_reload = time.time()
                 site.only_live()
-                ciclo(site, cfg, est, casador)
+                try:
+                    ciclo(site, cfg, est, casador)
+                finally:  # depois das apostas, para não atrasá-las, e mesmo que as stats falhem
+                    gravar_odds_intervalo(site, gravador)
             except Exception as e:
                 est.erro(f"ciclo: {e}")
                 traceback.print_exc()
@@ -270,6 +288,8 @@ def main() -> None:
         pass
     finally:
         site.stop()
+        if gravador:
+            gravador.fechar()
 
 
 if __name__ == "__main__":

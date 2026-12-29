@@ -95,6 +95,27 @@ GRADE_JS = """() => {
   return out;
 }"""
 
+# odds do jogo todo de cada jogo no intervalo: gols (mercado 3) e handicap (mercado 2), linhas principais e alternativas
+INTERVALO_JS = """() => {
+  const out = [];
+  for (const t of document.querySelectorAll('.odds-container-live table.events')) {
+    const n = t.querySelector('[data-home-team]');
+    const txt = (s) => ((t.querySelector(s) || {}).innerText || '').trim();
+    if (!n || txt('.liveInfo').toUpperCase() !== 'HT') continue;
+    const nomes = n.querySelectorAll('.team-name-container > span');
+    const verm = (e) => { const c = e && e.querySelector('i.redCard'); return c ? parseInt(c.innerText) || 1 : 0; };
+    const odds = [];
+    for (const a of t.querySelectorAll('a.odds[id]')) {
+      const c = a.parentElement && a.parentElement.querySelector('.style-lock');
+      if (c && !c.classList.contains('lock-hidden')) continue;
+      odds.push([a.id, ((a.querySelector('span') || {}).innerText || '').trim()]);
+    }
+    out.push({ evento: t.id.replace(/^e/, ''), home: n.dataset.homeTeam.trim(), away: n.dataset.awayTeam.trim(),
+               liga: n.dataset.leagueName || '', placar: txt('.live-score'), vh: verm(nomes[0]), va: verm(nomes[1]), odds });
+  }
+  return out;
+}"""
+
 CUPOM_JS = """() => {
   const its = [...document.querySelectorAll('.SingleBetComponent .BetItemComponent')];
   const t = (e, s) => ((e.querySelector(s) || {}).innerText || '').trim();
@@ -145,6 +166,36 @@ def linhas_da_grade(jogos: List[dict]) -> List[Line]:
                 home_goals=int(m.group(1)), away_goals=int(m.group(2)), red_home=j["vh"], red_away=j["va"],
                 minute=minuto(j["relogio"]), ft_line=float(raw), ft_line_raw=raw,
                 ft_over=parse_odd(over["odd"]), ft_under=parse_odd(under["odd"])))
+    return out
+
+
+def odds_do_intervalo(jogos: List[dict]) -> List[dict]:
+    """Uma entrada por linha com os dois lados abertos. No handicap, linha = handicap do mandante: o site guarda
+    no id a linha de cada lado (mandante -0.25 / visitante 0.25), então a do visitante é invertida para formar o par."""
+    out = []
+    for j in jogos:
+        m = re.match(r"\s*(\d+)\s*-\s*(\d+)", j["placar"])
+        if not m or re.search(r"corner|booking", j["liga"], re.I):
+            continue
+        pares: dict = {}
+        for id_, odd in j["odds"]:
+            p = id_.split("|")
+            if len(p) != 6 or p[0] != j["evento"] or p[1] != "0" or not parse_odd(odd):
+                continue
+            if p[2] == "3" and p[3] in "34":
+                mercado, lado, linha = "gols", int(p[3]) - 3, float(p[5])
+            elif p[2] == "2" and p[3] in "01":
+                mercado, lado = "handicap", int(p[3])
+                linha = float(p[5]) * (-1 if lado else 1) + 0.0  # + 0.0 evita -0.0
+            else:
+                continue
+            pares.setdefault((mercado, p[4], linha), {})[lado] = parse_odd(odd)
+        for (mercado, alt, linha), lados in pares.items():
+            if len(lados) == 2:
+                out.append({"evento_id": int(j["evento"]), "liga": j["liga"], "home": j["home"], "away": j["away"],
+                            "gh": int(m.group(1)), "ga": int(m.group(2)), "vh": j["vh"], "va": j["va"],
+                            "mercado": mercado, "principal": int(alt == "0"), "linha": linha,
+                            "odd1": lados[0], "odd2": lados[1]})
     return out
 
 
@@ -297,6 +348,12 @@ class PS3838Site:
         if not self._logado():  # visitante vê odds atrasadas
             raise RuntimeError("PS3838 sem login: não uso as odds de visitante (atrasadas)")
         return linhas_da_grade(self.page.evaluate(GRADE_JS))
+
+    def odds_intervalo(self) -> List[dict]:
+        """Odds de gols e handicap dos jogos que estão no intervalo agora (só leitura da tela)."""
+        if not self._logado():
+            raise RuntimeError("PS3838 sem login: não uso as odds de visitante (atrasadas)")
+        return odds_do_intervalo(self.page.evaluate(INTERVALO_JS))
 
     def line_on_screen(self, lid: str) -> bool:
         return bool(self.page.evaluate("(id) => !!document.getElementById(id)", lid))

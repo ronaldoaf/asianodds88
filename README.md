@@ -45,6 +45,16 @@ python -m pytest tests -q                    # testes com um site falso local
 - Usa o mesmo `perfil-chrome`: feche o bot da AsianOdds antes. `SITE=ps3838` no `.env` torna o PS3838 o padrão.
 - Se o envio ficar sem resposta, o bot registra o jogo e não repete a aposta: confira em Pending Bets.
 
+### Odds do intervalo no MySQL
+Com `MYSQL_HOST`, `MYSQL_USER` e `MYSQL_PASS` no ambiente ou no `.env` (`MYSQL_DB` é opcional, padrão `u115106482_half`),
+o bot no PS3838 grava a cada ciclo as odds dos jogos que estão no intervalo, com as linhas que a grade mostrar.
+As tabelas são criadas na primeira gravação (`bot/odds_db.py`):
+- `odds_ht_gl_ps3838`: `gl` linha de gols do jogo todo, `oo` odd over, `ou` odd under;
+- `odds_ht_ah_ps3838`: `ah` handicap do mandante contado a partir do placar atual, `oh` odd mandante, `oa` odd visitante.
+
+Nas duas: `capturado_utc` (UTC), `evento_id` do PS3838, liga, times, placar (`gh`, `ga`), vermelhos (`vh`, `va`) e
+`principal` (1 = linha principal, 0 = alternativa). Falha no banco só gera aviso: não atrasa nem impede apostas.
+
 ## Pontos de atenção
 - O modelo foi treinado com odds da Bet365; as da Pinnacle tendem a ser maiores e inflar o índice. Rode em simulação e
   revise `MINIMO_INDICE` antes de apostar.

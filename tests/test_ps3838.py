@@ -3,14 +3,16 @@
 Uso:  python -m pytest tests -q
 """
 import json
+import time
 
 import pytest
 from playwright.sync_api import sync_playwright
 
 from bot import main as m
+from bot import odds_db
 from bot.config import Config
 from bot.modelo import calc_index
-from bot.ps3838 import PS3838Site, linhas_da_grade, mesma_selecao, minuto, numero, resultado_envio
+from bot.ps3838 import PS3838Site, linhas_da_grade, mesma_selecao, minuto, numero, odds_do_intervalo, resultado_envio
 
 UNDER = "77|0|3|4|0|2.25"
 ALT = "77|0|3|4|1|2.5"
@@ -251,3 +253,79 @@ def test_main_odd_mudou_tenta_de_novo(site):
     with pytest.raises(RuntimeError, match="LINE_CHANGED"):
         m.apostar(site, _candidato(site), site.cfg, 1000, _Estado())
     assert envios(site) == 3
+
+
+# ---------- odds do intervalo no MySQL ----------
+# ids copiados de um jogo real no intervalo (29/12/2026)
+JOGO_HT = {"evento": "5", "home": "A", "away": "B", "liga": "L", "placar": "1-0", "vh": 0, "va": 1, "odds": [
+    ["5|0|2|0|0|0.25", "1.990"], ["5|0|2|1|0|-0.25", "1.854"], ["5|0|2|0|1|0", "2.730"], ["5|0|2|1|1|0", "1.476"],
+    ["5|0|3|3|0|2.25", "1.751"], ["5|0|3|4|0|2.25", "2.090"], ["5|0|3|3|1|2", "1.408"],
+    ["5|1|3|3|0|1", "1.9"], ["5|1|3|4|0|1", "1.9"], ["5|0|1|0|0|0", "1.684"]]}
+
+
+def test_odds_do_intervalo():
+    r = {(o["mercado"], o["principal"], o["linha"]): (o["odd1"], o["odd2"]) for o in odds_do_intervalo([JOGO_HT])}
+    # fora: Over 2 sem o par, 1º tempo e 1x2
+    assert r == {("handicap", 1, 0.25): (1.99, 1.854), ("handicap", 0, 0): (2.73, 1.476), ("gols", 1, 2.25): (1.751, 2.09)}
+
+
+def test_so_le_jogo_no_intervalo(site):
+    r = site.odds_intervalo()
+    assert [(o["mercado"], o["linha"], o["odd1"], o["odd2"]) for o in r] == \
+        [("gols", 2.25, 1.934, 1.9), ("gols", 2.5, 2.32, 1.617)]
+    assert (r[0]["evento_id"], r[0]["gh"], r[0]["ga"], r[0]["vh"], r[0]["va"]) == (77, 1, 0, 0, 1)
+    site.page.evaluate("document.querySelector('.liveInfo').innerText = \"2H 1'\"")
+    assert site.odds_intervalo() == []
+
+
+class _Banco:
+    """Conexão falsa que guarda o que foi enviado; falha nas primeiras `falhas` conexões."""
+    def __init__(self, falhas=0):
+        self.falhas, self.sql, self.linhas, self.commits = falhas, [], [], 0
+
+    def conectar(self):
+        if self.falhas:
+            self.falhas -= 1
+            raise OSError("fora do ar")
+        return self
+
+    cursor = lambda self: self  # noqa: E731
+    __enter__ = lambda self: self  # noqa: E731
+    __exit__ = lambda self, *a: None  # noqa: E731
+    close = lambda self: None  # noqa: E731
+
+    def execute(self, sql):
+        self.sql.append(sql)
+
+    def executemany(self, sql, linhas):
+        assert all(sql.count("%s") == len(x) for x in linhas)
+        self.linhas += [(sql.split("`")[1], *x) for x in linhas]
+
+    def commit(self):
+        self.commits += 1
+
+
+def test_gravador_grava_e_tenta_de_novo(monkeypatch):
+    monkeypatch.setattr(odds_db, "ESPERA_MIN_S", 0.05)
+    b = _Banco(falhas=2)
+    g = odds_db.GravadorOdds(b.conectar)
+    g.adicionar(odds_do_intervalo([JOGO_HT]), quando=0)
+    fim = time.time() + 5
+    while not b.commits and time.time() < fim:
+        time.sleep(0.02)
+    g.fechar()
+    assert not g._t.is_alive() and b.commits == 1 and len(b.sql) == 2
+    assert ("odds_ht_gl_ps3838", "1970-01-01 00:00:00", 5, "L", "A", "B", 1, 0, 0, 1, 1, 2.25, 1.751, 2.09) in b.linhas
+    assert len(b.linhas) == 3
+
+
+def test_sem_credenciais_fica_desligado(monkeypatch, capsys):
+    for n in ("MYSQL_HOST", "MYSQL_USER", "MYSQL_PASS"):
+        monkeypatch.delenv(n, raising=False)
+    assert odds_db.GravadorOdds.do_ambiente() is None
+    assert "DESLIGADA" in capsys.readouterr().out
+
+
+def test_falha_na_leitura_nao_derruba_o_ciclo(site):
+    site.page.evaluate("document.querySelector('.AccountInfoComponent').remove()")
+    m.gravar_odds_intervalo(site, object())  # sem login: só avisa
