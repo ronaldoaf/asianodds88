@@ -31,6 +31,12 @@ ABREVIACOES = {
     "dep": "deportivo", "int": "internacional", "inter": "inter", "muenchen": "munich", "munchen": "munich",
     "wolves": "wolverhampton", "spurs": "tottenham", "psg": "paris saint germain",
 }
+# nomes que a comparação não resolve sozinha; o aliases.json vale mais que esta lista
+APELIDOS = {
+    "Al Wahda Mecca": "Al-Wehda Mecca",
+    "Al-Bukayriyah FC": "Al Bukiryah",
+    "Milton Keynes Dons": "MK Dons",
+}
 CATEGORIAS = [
     (r"\(w\)|\bwomen\b|\bwomens\b|\bladies\b|\bfem(enino|enina|inine)?\b|\bfeminino\b", "w"),
     (r"\bu-?(\d{2})\b|\bsub-?(\d{2})\b|\bunder ?(\d{2})\b", "u"),
@@ -98,9 +104,9 @@ class Casador:
                  minimo=0.9, pior_minima=0.75, margem=0.03):
         self.aliases_path, self.pendentes_path = Path(aliases_path), Path(pendentes_path)
         self.minimo, self.pior_minima, self.margem = minimo, pior_minima, margem
-        self.aliases: Dict[str, str] = {}
+        self.aliases: Dict[str, str] = dict(APELIDOS)
         if self.aliases_path.exists():
-            self.aliases = json.loads(self.aliases_path.read_text(encoding="utf-8"))
+            self.aliases.update(json.loads(self.aliases_path.read_text(encoding="utf-8")))
 
     def _alias(self, nome: str) -> str:
         return self.aliases.get(nome, nome)
