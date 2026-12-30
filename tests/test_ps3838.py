@@ -10,9 +10,10 @@ from playwright.sync_api import sync_playwright
 
 from bot import main as m
 from bot import odds_db
+from bot.casamento import Casador
 from bot.config import Config
 from bot.modelo import calc_index
-from bot.ps3838 import PS3838Site, linhas_da_grade, mesma_selecao, minuto, numero, juntar_ao_jogo, odds_do_intervalo, resultado_envio
+from bot.ps3838 import ATIVO_JS, PS3838Site, linhas_da_grade, mesma_selecao, minuto, numero, juntar_ao_jogo, odds_do_intervalo, resultado_envio
 
 UNDER = "77|0|3|4|0|2.25"
 ALT = "77|0|3|4|1|2.5"
@@ -133,6 +134,59 @@ def test_menu_travado_em_team_totals_da_erro(site):
     site.page.evaluate("window.cfg.travado = true")
     with pytest.raises(RuntimeError, match="Matches"):
         site.only_live()
+
+
+RECOLHIDO = """() => {
+  const m = document.querySelector('.SportMenuItemComponent'), aberto = m.innerHTML, g = document.querySelector('#oddspage');
+  g.insertAdjacentHTML('afterbegin', '<div class="title">SOCCER EARLY TEAM TOTALS</div>');
+  m.innerHTML = '<div class="SportMenuItemInfoComponent">Soccer</div>';
+  m.firstChild.onclick = () => { if (window.cfg.travado) return;
+    m.innerHTML = aberto; g.querySelector('.title').innerText = 'SOCCER LIVE MATCHES';
+    m.querySelectorAll('.market').forEach(e => e.classList.toggle('selected', e.dataset.id === '1|0')); };
+}"""
+
+
+def _espera_curta(site, monkeypatch):
+    espera = site.page.wait_for_selector
+    monkeypatch.setattr(site.page, "wait_for_selector", lambda s, **k: espera(s, **{**k, "timeout": 200}))
+
+
+def test_menu_recolhido_em_team_totals_volta_sozinho(site, monkeypatch):
+    """Caso real de 30/12/2026: título em Early Team Totals e nenhum item de mercado no menu."""
+    _espera_curta(site, monkeypatch)
+    site.page.evaluate(RECOLHIDO)
+    assert site.only_live() is True
+    assert site.page.locator(".selected").inner_text() == "Matches"
+    assert site.only_live() is False
+
+
+def test_menu_recolhido_que_nao_abre_da_erro(site, monkeypatch):
+    _espera_curta(site, monkeypatch)
+    site.page.evaluate(RECOLHIDO)
+    site.page.evaluate("window.cfg.travado = true")
+    with pytest.raises(RuntimeError, match="TEAM TOTALS"):
+        site.only_live()
+
+
+def test_segunda_aba_volta_para_matches_mesmo_com_falha(site, monkeypatch):
+    site.cfg.ps_url, voltou = "http://falso.test/", []
+    original = site._ir_para_matches
+    monkeypatch.setattr(site, "_ir_para_matches", lambda p, **k: (original(p, **k), voltou.append(p.evaluate(ATIVO_JS))))
+    monkeypatch.setattr("bot.ps3838.odds_do_intervalo", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        site.odds_secao({"team_totals": []})
+    assert voltou == ["1|0"] and len(site.ctx.pages) == 1
+
+
+@pytest.mark.parametrize("b365, ps", [
+    (("Plymouth", "Milton Keynes Dons"), ("Plymouth Argyle", "MK Dons")),
+    (("Al-Bukayriyah FC", "Al Najma"), ("Al Bukiryah", "Al-Najma")),
+    (("Al Wahda Mecca", "Jeddah Club"), ("Al-Wehda Mecca", "Jeddah Club"))])
+def test_nomes_que_nao_casavam(tmp_path, b365, ps):
+    (tmp_path / "a.json").write_text('{"Plymouth": "Plymouth Argyle"}', encoding="utf-8")
+    c = Casador(tmp_path / "a.json", tmp_path / "p.json")
+    jogo = type("P", (), {"home": ps[0], "away": ps[1], "home_goals": 1, "away_goals": 0})()
+    assert c.casar({"home": b365[0], "away": b365[1], "gH": 1, "gA": 0}, [jogo]) == (jogo, "ok")
 
 
 def test_sem_menu_avisa(site, capsys, monkeypatch):

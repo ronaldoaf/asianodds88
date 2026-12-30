@@ -57,6 +57,18 @@ MENU_JS = """(id) => {
   return '';
 }"""
 
+# clica no título "Soccer" do menu: abre o futebol já em Today > Matches, mesmo se o menu dele estiver recolhido
+# (sem os itens Matches / Team Totals). Conferido no site em 30/12/2026.
+FUTEBOL_JS = """() => {
+  const e = ['.SportNoLiveTabContentComponent ', '.SportLiveTabContentComponent ', '']
+    .map(s => document.querySelector(s + '.SportMenuItemComponent.sp29 .SportMenuItemInfoComponent')).find(x => x);
+  if (e) e.click();
+  return !!e;
+}"""
+
+TITULO_JS = "() => (document.querySelector('#oddspage .title') || {}).innerText || ''"
+OUTRA_SECAO = re.compile(r"team totals|corners|bookings|1st half", re.I)  # títulos de grades sem os gols do jogo todo
+
 # mercado ativo no menu de futebol, ou null se o menu não está na tela
 ATIVO_JS = """() => { const m = document.querySelector('.SportMenuItemComponent.sp29 .market.selected');
   return m ? m.dataset.id : null; }"""
@@ -64,6 +76,8 @@ ATIVO_JS = """() => { const m = document.querySelector('.SportMenuItemComponent.
 # o que está na tela, para achar diferenças entre a conta logada e a visão de visitante (sem dados da conta)
 DIAG_JS = """() => JSON.stringify({ caminho: location.pathname,
   visao: localStorage.getItem('view'), titulo: ((document.querySelector('#oddspage .title') || {}).innerText || ''),
+  futebol: [...document.querySelectorAll('.SportMenuItemComponent.sp29')]
+    .map(e => e.className + ' < ' + e.parentElement.className + ': ' + e.textContent.trim().slice(0, 40)).slice(0, 6),
   itens: [...document.querySelectorAll('div, a, li, span, button')]
     .filter(e => !e.childElementCount && /^(matches|team totals)$/i.test(e.textContent.trim())).slice(0, 6)
     .map(e => [e, e.parentElement, e.parentElement.parentElement]
@@ -339,24 +353,39 @@ class PS3838Site:
     def only_live(self) -> bool:
         """Garante futebol > Today > Matches (o site pode abrir em outro mercado, como Team Totals).
         Roda a cada ciclo; a leitura da grade já se limita ao bloco ao vivo. True se mudou algo."""
-        p, mudou = self.page, False
-        try:
-            p.wait_for_selector(".SportMenuItemComponent.sp29 .market[data-id]", state="attached", timeout=15000)
-        except PWTimeout:
-            print("AVISO: não achei o menu de futebol (Matches / Team Totals) na página:", p.evaluate(DIAG_JS))
-        for _ in range(4):
-            clicou = p.evaluate(MENU_JS, MERCADO_MATCHES)
-            if not clicou:
+        return self._ir_para_matches(self.page)
+
+    def _ir_para_matches(self, p: Page, espera_ms: int = 2500) -> bool:
+        """Se o menu de futebol estiver recolhido ou a grade continuar em outra seção, clica em "Soccer" e confere
+        de novo. Dá erro se mesmo assim a grade for de outra seção."""
+        mudou = False
+        for tentativa in (1, 2):
+            try:
+                p.wait_for_selector(".SportMenuItemComponent.sp29 .market[data-id]", state="attached",
+                                    timeout=15000 if tentativa == 1 else 5000)
+            except PWTimeout:
+                pass
+            for _ in range(4):
+                clicou = p.evaluate(MENU_JS, MERCADO_MATCHES)
+                if not clicou:
+                    break
+                print(f"Menu do PS3838 ajustado: {clicou}.")
+                mudou = True
+                p.wait_for_timeout(espera_ms)  # a grade recarrega depois do clique
+            ativo, titulo = p.evaluate(ATIVO_JS), p.evaluate(TITULO_JS)
+            if ativo == MERCADO_MATCHES and not OUTRA_SECAO.search(titulo) and "EARLY" not in titulo.upper():
+                return mudou
+            if tentativa == 2 or not p.evaluate(FUTEBOL_JS):
                 break
-            print(f"Menu do PS3838 ajustado: {clicou}.")
+            print(f"Menu do PS3838 fora de Matches (título: {titulo or 'nenhum'}): abrindo Soccer de novo.")
             mudou = True
-            p.wait_for_timeout(2500)  # a grade recarrega depois do clique
-        ativo = p.evaluate(ATIVO_JS)
+            p.wait_for_timeout(espera_ms)
         if ativo not in (None, MERCADO_MATCHES):
             raise RuntimeError(f"não consegui selecionar Matches no menu (ativo: {ativo}) {p.evaluate(DIAG_JS)}")
-        titulo = p.evaluate("() => (document.querySelector('#oddspage .title') || {}).innerText || ''")
-        if re.search(r"team totals", titulo, re.I):
-            raise RuntimeError(f"a grade continua em Team Totals: {p.evaluate(DIAG_JS)}")
+        if OUTRA_SECAO.search(titulo):
+            raise RuntimeError(f"a grade continua em {titulo.strip()}: {p.evaluate(DIAG_JS)}")
+        if ativo is None:
+            print("AVISO: não achei o menu de futebol (Matches / Team Totals) na página:", p.evaluate(DIAG_JS))
         return mudou
 
     def is_logged_out(self) -> bool:
@@ -387,6 +416,7 @@ class PS3838Site:
         """{seção: jogos de odds_intervalo} -> {seção: odds}. Usa uma segunda aba da mesma sessão, fechada no fim:
         a aba das apostas nunca sai de Matches. Uma seção que falha não aparece no resultado."""
         out: dict = {}
+        mexeu = False
         p = self.ctx.new_page()
         try:
             p.goto(self.cfg.ps_url, wait_until="domcontentloaded", timeout=20000)
@@ -397,6 +427,7 @@ class PS3838Site:
                 if not p.locator(f'.SportMenuItemComponent.sp29 .market[data-id="{menu}"]').count():
                     out[secao] = []  # hoje o site não oferece essa seção
                     continue
+                mexeu = True
                 try:
                     for _ in range(4):
                         if not p.evaluate(MENU_JS, menu):
@@ -407,10 +438,14 @@ class PS3838Site:
                     out[secao] = juntar_ao_jogo(odds_do_intervalo(p.evaluate(INTERVALO_JS), secao), jogos, secao)
                 except PWTimeout:
                     print(f"   {secao}: a seção não mostrou jogos ao vivo")
-            p.evaluate(MENU_JS, MERCADO_MATCHES)  # o site lembra a última seção: deixa em Matches
-            p.wait_for_timeout(300)
         finally:
-            p.close()
+            try:
+                if mexeu:  # o site lembra a última seção: volta para Matches mesmo se a leitura falhou
+                    self._ir_para_matches(p, espera_ms=400)
+            except Exception as e:
+                print("   AVISO: a segunda aba não voltou para Matches:", (str(e).splitlines() or [""])[0][:200])
+            finally:
+                p.close()
         return out
 
     def line_on_screen(self, lid: str) -> bool:
